@@ -34,6 +34,7 @@ __all__ = ["GraphCompiler"]
 
 import logging
 import math
+from copy import copy
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -45,10 +46,13 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
-from hyper_parallel.models.build_options import FSDP2Config
+from hyper_parallel.distributed.mesh import MeshContext
+from hyper_parallel.models.build_options import FSDP2Config, get_device_type
 from hyper_parallel.models.external_state import get_model_external_state
 
+from . import checkpoint_metadata, optimizer_state
 from .graph_parallel_plan import GraphParallelPlan
+from .mixed_precision import GraphMixedPrecision
 from .pass_config import (
     GradientReduction,
     PassConfig,
@@ -56,6 +60,7 @@ from .pass_config import (
     normalize_dp_mode,
 )
 from .passes.pipeline import PassPipeline
+from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
 from .passes.activation_checkpoint import prepare_activation_checkpoint
 from .tracer.dynamic_shapes import normalize_dynamic_arg_dims
@@ -98,7 +103,7 @@ class GraphCompiler:
             trainer_config: Optional trainer topology used only to infer a
                 default ``PassConfig`` when ``pass_config`` is omitted.
             device: Device to place the model and run the graph on. Defaults
-                to the NPU device when available, otherwise CPU.
+                to the available accelerator (CUDA/NPU), otherwise CPU.
             mesh_context: Optional automodel ``MeshContext`` carrying the
                 pre-built parallel meshes. Model forwards retain their TP/EP
                 groups; the compiler registers the dense shard sub-mesh under
@@ -123,6 +128,7 @@ class GraphCompiler:
         self.model = model
         self.train_fn = train_fn
         self.parallel_plan = parallel_plan
+        self._explicit_pass_config = pass_config is not None
         self.pass_config = self._resolve_pass_config(
             pass_config=pass_config,
             trainer_config=trainer_config,
@@ -135,16 +141,20 @@ class GraphCompiler:
         self._expert_replicate_group_name: Optional[str] = None
         self._expert_replicate_degree: int = 1
         self._fsdp_config = getattr(trainer_config, 'fsdp_config', None)
+        self._fp32_main_params = getattr(getattr(trainer_config, "optimizer", None), "fp32_main_params", False)
+        self._mixed_precision: Optional[GraphMixedPrecision] = None
         self._parameter_meshes = {}
         self._parameter_groups = {}
         self._parameter_shapes = {}
         self._parameter_layouts = None
+        self._optimizer_layout_source = None
+        self._optimizer_parameter_layouts = None
         self._layout_signature = None
-        self.device = device or (
-            torch.device("npu")
-            if (hasattr(torch, "npu") and torch.npu.is_available())
-            else torch.device("cpu")
-        )
+        self._source_parameter_layouts = None
+        self._source_layout_signature = None
+        self._post_compile_hooks: List[Callable[[], None]] = []
+        self._compile_started = False
+        self.device = device or torch.device(get_device_type())
 
         self.pass_config.validate()
 
@@ -190,6 +200,156 @@ class GraphCompiler:
             self._joint_graph.graph_module.parameter_layouts = self._parameter_layouts
         return self._parameter_layouts
 
+    @property
+    def optimizer_parameter_layouts(self) -> Optional[dict]:
+        """Return logical layouts and valid local shapes after physical sharding.
+
+        Gradient clipping describes padded storage, whereas matrix optimizers
+        must exclude padding from their logical matrices. The valid local shape
+        follows the pass's ceil-chunk sharding, including empty trailing shards.
+        """
+        layouts = self.parameter_layouts
+        if layouts is None:
+            return None
+        if layouts is self._optimizer_layout_source:
+            return self._optimizer_parameter_layouts
+        sharded = getattr(self._joint_graph.graph_module, "fsdp_sharded_param_names", frozenset())
+        result = {}
+        for name, parameter in self.model.named_parameters():
+            if parameter not in layouts:
+                continue
+            shape = self._parameter_shapes.get(name)
+            if shape is None:
+                raise ValueError(f"Missing pre-shard shape for graph optimizer parameter {name!r}")
+            local_shape = tuple(parameter.shape)
+            if name in sharded:
+                mesh = self._parameter_fsdp_mesh(name)
+                axis = self._fsdp_shard_axis(mesh)
+                coordinate = mesh.get_coordinate()
+                if coordinate is None:
+                    raise ValueError(f"Current rank is outside the FSDP mesh for graph optimizer parameter {name!r}")
+                rank = coordinate[axis]
+                valid_rows = min(local_shape[0], max(shape[0] - rank * local_shape[0], 0))
+                local_shape = (valid_rows, *local_shape[1:])
+            source_layout = self.source_global_layout(name, len(shape))
+            if source_layout is not None:
+                shape = source_layout.get_global_shape(shape)
+            layout = layouts[parameter]
+            if tuple(shape) != tuple(layout.tensor_shape):
+                layout = copy(layout)
+                layout.set_tensor_meta(tuple(shape), make_contiguous_strides_for(shape), parameter.dtype)
+            result[parameter] = (layout, local_shape)
+        self._optimizer_layout_source = layouts
+        self._optimizer_parameter_layouts = result
+        return result
+
+    @property
+    def source_parameter_layouts(self) -> Optional[dict]:
+        """Pre-FSDP layouts for source-local parameters, available before compile.
+
+        A restored checkpoint is loaded before the lazy compile, when TP/EP
+        parameters are source-local plain tensors rather than sharded storage.
+        Describing that state lets DCP map a global checkpoint onto the correct
+        local slice instead of treating every rank as the first shard.
+        """
+        if self._joint_graph is not None:
+            return None
+        parameters = dict(self.model.named_parameters())
+        signature = tuple((id(param), tuple(param.shape), param.dtype, param.device) for param in parameters.values())
+        if signature != self._source_layout_signature:
+            self._source_parameter_layouts = (
+                checkpoint_metadata.build_source_parameter_layouts(self, parameters)
+            )
+            self._source_layout_signature = signature
+        return self._source_parameter_layouts
+
+    @property
+    def joint_graph(self) -> Optional[Any]:
+        """The compiled joint graph, or ``None`` before lazy compilation."""
+        return self._joint_graph
+
+    @property
+    def mesh_context(self) -> Optional[Any]:
+        """The automodel mesh context attached at construction, if any."""
+        return self._mesh_context
+
+    @property
+    def parameter_shapes(self) -> Dict[str, Tuple[int, ...]]:
+        """Pre-shard parameter shapes captured at compile time (name -> shape)."""
+        return self._parameter_shapes
+
+    def ensure_expert_param_names(self) -> None:
+        """Populate expert FQNs from the model when no plan already provides them.
+
+        Checkpoint metadata can be requested before the lazy compile, so this
+        mirrors the expert discovery ``_init_expert_dp`` performs during mesh
+        setup.
+        """
+        if self._expert_param_names or self._mesh_context is None:
+            return
+        if getattr(self._mesh_context, "ep_size", 1) <= 1:
+            return
+        self._expert_param_names = self._discover_expert_param_names()
+
+    def _discover_expert_param_names(self) -> set[str]:
+        """Return FQNs of parameters owned by modules exposing local experts."""
+        parameters = {
+            id(parameter)
+            for module in self.model.modules()
+            if hasattr(module, "local_expert_count")
+            for parameter in module.parameters(recurse=False)
+        }
+        return {
+            name
+            for name, parameter in self.model.named_parameters(remove_duplicate=False)
+            if id(parameter) in parameters
+        }
+
+    def _validate_compile_mode(self) -> None:
+        """Reject unsupported ownership and dynamic pipeline combinations."""
+        external = get_model_external_state(self.model)
+        if external is not None and external.parameters:
+            raise ValueError("GraphCompiler does not support externally managed parameters yet")
+
+        # Validate the terminal backend before tracing / partitioning mutates
+        # the live model, so a missing DVM backend fails on a retry-safe state.
+        validate_inductor_backend(self.pass_config)
+
+        if (
+            self.dynamic or self.dynamic_arg_dims is not None
+        ) and self.pass_config.pp_enabled:
+            raise ValueError(
+                "Dynamic shapes with pipeline parallel are not supported yet; disable PP or dynamic shapes"
+            )
+
+    def _build_mixed_precision(self) -> Optional[GraphMixedPrecision]:
+        """Reuse eager precision and reject combinations requiring a different sync schedule."""
+        config = self._fsdp_config
+        if not isinstance(config, FSDP2Config):
+            return None
+        precision = config.mix_precision
+        if not any((precision.param_dtype, precision.reduce_dtype, precision.output_dtype, precision.custom_params)):
+            return None
+        if not self.pass_config.fsdp_enabled:
+            # A one-rank trainer can apply the dtype policy without enabling FSDP passes.
+            if self._explicit_pass_config or (dist.is_initialized() and dist.get_world_size() > 1):
+                return None
+        mesh = self._mesh_context or MeshContext()
+        manager = FSDP2Manager(config, mesh, self._fp32_main_params)
+        policy, modules = manager.mixed_precision_bindings(self.model, self.source_shard_info)
+        mixed_precision = GraphMixedPrecision(self.model, policy, modules)
+        # Module I/O casts can still apply with the existing communication schedule.
+        if not mixed_precision.has_param_or_grad_casts:
+            return mixed_precision
+        replicate_degree = self.pass_config.dp_replicate_degree or mesh.dp_replicate_size
+        if max(replicate_degree, self._expert_replicate_degree, mesh.cp_size) > 1:
+            raise ValueError("Graph FSDP mixed precision requires one DP/EDP replica and CP=1")
+        if self.pass_config.pp_enabled or not config.requires_grad_sync or config.replicate_params:
+            raise ValueError(
+                "Graph FSDP mixed precision does not support PP, deferred gradient sync or replicate_params"
+            )
+        return mixed_precision
+
     def compile(self, **inputs: Any) -> None:
         """
         Compile model into parallel graph
@@ -201,16 +361,14 @@ class GraphCompiler:
             **inputs: Model inputs, forwarded to ``train_fn`` as keyword
                 arguments and used to trace the joint graph
         """
-        external = get_model_external_state(self.model)
-        if external is not None and external.parameters:
-            raise ValueError("GraphCompiler does not support externally managed parameters yet")
-
-        if (
-            self.dynamic or self.dynamic_arg_dims is not None
-        ) and self.pass_config.pp_enabled:
-            raise ValueError(
-                "Dynamic shapes with pipeline parallel are not supported yet; disable PP or dynamic shapes"
+        if self._compile_started:
+            raise RuntimeError(
+                "GraphCompiler.compile() may only be called once: the "
+                "partitioning passes mutate the live model in place, so "
+                "re-compiling (even after a failed attempt) would trace an "
+                "already-partitioned model"
             )
+        self._validate_compile_mode()
         if self._pytree_pre_hook is not None:
             self._pytree_pre_hook()
 
@@ -222,16 +380,13 @@ class GraphCompiler:
         ):
             raise ValueError("Graph TP requires source_shard_info from the sharding plan")
 
-        if self.pass_config.fsdp_enabled and dist.is_initialized():
-            # Only build the FSDP mesh when distributed is actually up.
-            # ``FSDPPass`` early-returns when ``world_size == 1``, so a
-            # single-process run (no dist, or a single rank) compiles and
-            # runs as plain graph mode without sharding.
+        if self.pass_config.fsdp_enabled and dist.is_initialized() and dist.get_world_size() > 1:
             self._init_device_mesh(self._mesh_context)
 
-        # Activation checkpointing must resolve its scope and run the adapter's
-        # runtime hook BEFORE tracing: the hook configures state the model's
-        # forward reads. The pass receives the same scope so the hook runs once.
+        # Activation checkpointing must resolve its scope BEFORE tracing so
+        # block discovery happens once. The pass receives the same scope; a
+        # directly injected scope's optional runtime hook also runs here, before
+        # the model's forward reads the state it configures.
         ac_scope = None
         if self.pass_config.ac_mode != "off":
             ac_scope = prepare_activation_checkpoint(self.model, self.pass_config)
@@ -240,12 +395,15 @@ class GraphCompiler:
         self._parameter_shapes = {name: tuple(param.shape) for name, param in self.model.named_parameters()}
         self._layout_signature = None
 
+        self._mixed_precision = self._build_mixed_precision()
         trace_kwargs = {}
+        if self._mixed_precision is not None:
+            trace_kwargs["mixed_precision"] = self._mixed_precision
         if self.dynamic or self.dynamic_arg_dims is not None:
-            trace_kwargs = {
+            trace_kwargs.update({
                 "dynamic": self.dynamic,
                 "dynamic_arg_dims": self.dynamic_arg_dims,
-            }
+            })
         joint_graph = trace_model_graph(
             self.model, self.train_fn, inputs, **trace_kwargs
         )
@@ -261,11 +419,57 @@ class GraphCompiler:
 
         # Passes mutate ``graph_module`` in place and return it, so the
         # transformed graph lives on ``joint_graph`` for ``forward_backward``.
+        # Only the mutating passes make a retry unsafe, so guard from here.
+        self._compile_started = True
         pipeline.run(joint_graph.graph_module, **pass_kwargs)
 
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
+        hooks, self._post_compile_hooks = self._post_compile_hooks, []
+        for hook in hooks:
+            hook()
+
+    def add_post_compile_hook(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` once the next lazy compile has sharded the live model.
+
+        Args:
+            hook: No-argument callable invoked after the passes mutate the live
+                model; if compilation already happened it runs immediately.
+        """
+        if self.is_compiled:
+            hook()
+            return
+        self._post_compile_hooks.append(hook)
+
+    def reshard_optimizer_state(self, optimizers: Any) -> None:
+        """Re-shard pre-compile optimizer state onto the live FSDP shards.
+
+        Restored moments are dense at the pre-compile parameter shapes; once the
+        passes shard the model they must follow the same padded chunk geometry
+        or the first optimizer step sees a shape mismatch. See
+        :func:`~hyper_parallel.compile.optimizer_state.reshard_optimizer_state`.
+
+        Args:
+            optimizers: One optimizer or a list of optimizers whose leaf
+                ``state`` tensors should be re-sharded in place.
+        """
+        optimizer_state.reshard_optimizer_state(self, optimizers)
+
+    def attach_shard_metadata(self, *, strict_strided: bool = True) -> None:
+        """Annotate graph-sharded parameters for HF export and DCP consumers.
+
+        Args:
+            strict_strided: Raise on a strided FSDP shard (export cannot describe
+                it). Optimizer resharding passes False so an unrelated strided
+                parameter does not block resharding of parameters that do have
+                optimizer state.
+        """
+        checkpoint_metadata.attach_shard_metadata(self, strict_strided=strict_strided)
+
+    def attach_source_shard_metadata(self) -> None:
+        """Annotate source-local parameters for pre-compile checkpoint load/save."""
+        checkpoint_metadata.attach_source_shard_metadata(self)
 
     def forward_backward(self, **inputs: Any) -> Any:
         """
@@ -295,12 +499,20 @@ class GraphCompiler:
         return loss, loss_dict
 
     def set_pytree_pre_hook(self, hook: Callable[[], None]) -> "GraphCompiler":
-        """Register a no-arg hook run immediately before first compilation."""
+        """Register a no-arg hook run immediately before first compilation.
+
+        Args:
+            hook: Callback that prepares model state before tracing.
+        """
         self._pytree_pre_hook = hook
         return self
 
     def to(self, device: torch.device) -> "GraphCompiler":
-        """Move the model to ``device`` and remember it for graph execution."""
+        """Move the model to ``device`` and remember it for graph execution.
+
+        Args:
+            device: Target device for the model and graph inputs.
+        """
         self.device = torch.device(device)
         self.model = self.model.to(self.device)
         return self
@@ -331,29 +543,61 @@ class GraphCompiler:
             return ((Replicate(),), mesh["tp"])
         return None
 
+    def source_global_layout(self, name: str, ndim: int) -> Optional[Layout]:
+        """Build the pre-FSDP source layout for one parameter, if sharded.
+
+        Args:
+            name: Parameter FQN in the live model.
+            ndim: Number of tensor dims the source placements map onto.
+
+        Returns:
+            The source layout, or None when the parameter has no source shard.
+        """
+        source = self.source_layout_for_parameter(name)
+        if source is None or source[1] is None:
+            return None
+        layout = Layout.from_device_mesh(source[1])
+        layout.set_placements(tuple(source[0] or ()))
+        layout.placement_to_tensor_map(ndim)
+        return layout
+
     def _build_parameter_layouts(self, parameters: dict) -> Optional[dict]:
         """Describe actual local storage using common FSDP layout construction."""
         context = self._mesh_context
-        if context is None and self._fsdp_mesh is None:
+        sharded = getattr(self._joint_graph.graph_module, "fsdp_sharded_param_names", frozenset())
+        if context is None and self._fsdp_mesh is None and not self._parameter_meshes and not sharded:
             return None
         if self._fsdp_mesh is None and context is not None:
             # Plain graph mode still needs metadata, without creating collectives.
             self._init_mesh_from_context(context, self.pass_config.dp_mode, register_groups=False)
-        sharded = getattr(self._joint_graph.graph_module, "fsdp_sharded_param_names", frozenset())
         layouts = {}
         for name, parameter in parameters.items():
-            if not parameter.requires_grad:
-                continue
-            mesh = self._parameter_meshes.get(name)
-            if mesh is None:
-                mesh = self._expert_fsdp_mesh if name in self._expert_param_names else self._fsdp_mesh
-            if mesh is None:
-                raise ValueError("Parameter layouts require an initialized FSDP mesh or parameter binding")
+            # Frozen parameters still need a layout: they carry no gradient, but
+            # checkpoint export/DCP still gather and chop their weights, so they
+            # cannot be skipped here (grad clipping filters them separately).
+            mesh = self._parameter_fsdp_mesh(name)
             layouts[parameter] = self._build_parameter_layout(
                 parameter, mesh, self.source_layout_for_parameter(name), sharded=name in sharded,
                 unsharded_shape=self._parameter_shapes.get(name, tuple(parameter.shape)),
             )
         return layouts
+
+    def _parameter_fsdp_mesh(self, name: str) -> DeviceMesh:
+        """Return the mesh used to shard the named live parameter."""
+        mesh = self._parameter_meshes.get(name)
+        if mesh is None:
+            mesh = self._expert_fsdp_mesh if name in self._expert_param_names else self._fsdp_mesh
+        if mesh is None:
+            raise ValueError(f"Graph parameter {name!r} requires an initialized FSDP mesh or parameter binding")
+        return mesh
+
+    @staticmethod
+    def _fsdp_shard_axis(mesh: DeviceMesh) -> int:
+        """Resolve the axis used for physical FSDP or EDP row sharding."""
+        for index, name in enumerate(mesh.mesh_dim_names or ()):
+            if name in ("fsdp_shard", "edp_shard", "fsdp", "dp", "dp_shard"):
+                return index
+        raise ValueError(f"A physically sharded parameter requires a shard mesh axis; got {mesh.mesh_dim_names}")
 
     @staticmethod
     def _build_parameter_layout(
@@ -374,10 +618,9 @@ class GraphCompiler:
         shape = tuple(unsharded_shape)
         axis = None
         if sharded:
-            axis = next((index for index, name in enumerate(mesh.mesh_dim_names or ())
-                         if name in ("fsdp_shard", "edp_shard", "fsdp", "dp", "dp_shard")), None)
-            if axis is None or parameter.ndim == 0:
-                raise ValueError("A physically sharded parameter requires a shard mesh axis and a non-scalar shape")
+            axis = GraphCompiler._fsdp_shard_axis(mesh)
+            if parameter.ndim == 0:
+                raise ValueError("A physically sharded parameter requires a non-scalar shape")
             shape = (parameter.shape[0] * mesh.size(axis), *shape[1:])
         if source is not None and source[1] is not None:
             source_placements, source_mesh = source
@@ -418,6 +661,10 @@ class GraphCompiler:
                 self._register_mesh_group(group, shard)
                 registered[ranks] = group
             self._parameter_groups[name] = (registered[ranks], shard.size())
+
+    def _mesh_device_type(self) -> str:
+        """Return the backend of the self-built mesh, honoring ``device``."""
+        return torch.device(self.device).type
 
     def _init_device_mesh(self, mesh_context: Optional[Any] = None):
         """Initialize the DP process group(s) for the configured ``dp_mode``.
@@ -520,17 +767,7 @@ class GraphCompiler:
         mesh = context.fsdp_moe_mesh
         if mesh is None or "edp_shard" not in mesh.mesh_dim_names:
             raise ValueError("Graph EP requires the expert data-parallel shard mesh")
-        parameters = {
-            id(parameter)
-            for module in self.model.modules()
-            if hasattr(module, "local_expert_count")
-            for parameter in module.parameters(recurse=False)
-        }
-        self._expert_param_names = {
-            name
-            for name, parameter in self.model.named_parameters(remove_duplicate=False)
-            if id(parameter) in parameters
-        }
+        self._expert_param_names = self._discover_expert_param_names()
         if not self._expert_param_names:
             raise ValueError("Graph EP requires bound local expert parameters")
         names = tuple(mesh.mesh_dim_names)
@@ -653,13 +890,6 @@ class GraphCompiler:
             self.pass_config.dp_replicate_degree = dp_degree
         else:
             self.pass_config.fsdp_degree = dp_degree
-
-    @staticmethod
-    def _mesh_device_type() -> str:
-        """Return the backend device type for the self-built mesh."""
-        if hasattr(torch, "npu") and torch.npu.is_available():
-            return "npu"
-        return "cpu"
 
     def _init_mesh_from_context(self, mesh_context: Any, dp_mode: str, *, register_groups: bool = True) -> None:
         """Resolve and register the DP group(s) from an automodel ``MeshContext``.
@@ -957,14 +1187,22 @@ class GraphCompiler:
                 f"refusing to assign gradients to avoid silent misalignment."
             )
 
+        precision = self._mixed_precision
+        use_main = precision is not None and precision.policy.apply_grad_on_fp32_main_grad
+        attribute = "main_grad" if use_main else "grad"
         for param, grad in zip(trainable, grads):
-            if param.grad is None:
+            if precision is not None and not use_main:
+                # Eager rounds each reduced microbatch before adding to storage-dtype .grad.
+                grad = grad.to(param.dtype)
+            accumulated = getattr(param, attribute, None)
+            if accumulated is None:
                 # Match eager's gradient layout so optimizer kernels see the
                 # parameter's strides rather than a backward matmul's view.
-                param.grad = torch.empty_like(param)
-                param.grad.copy_(grad)
+                accumulated = torch.empty_like(param, dtype=grad.dtype if use_main else param.dtype)
+                accumulated.copy_(grad)
+                setattr(param, attribute, accumulated)
             else:
-                param.grad += grad
+                accumulated.add_(grad)
 
     @staticmethod
     def _trainable_params_in_state_order(

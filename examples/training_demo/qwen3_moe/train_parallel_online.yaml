@@ -11,7 +11,8 @@ model:
   validate_placement: false
 
 training:
-  train_iters: 10
+  epochs: 1
+  max_steps: 10
   train_samples: null
   eval_iters: 0
   global_batch_size: 8
@@ -42,6 +43,25 @@ fsdp_config:
   backward_prefetch_depth: 1
   comm_fusion: false
 
+activation_checkpoint:
+  mode: 'off' # full # off, selective, hybrid
+  full:
+    # This demo crops Qwen3-30B-A3B to four transformer layers.
+    recompute_layer: [0-3]
+    exclude_region:
+      swap:
+        group_swap: true
+        self_attn.o_proj: [0-3]
+        self_attn.linear_qkv: [0-3]
+        mlp.experts: [0-3]
+  selective:
+    recompute:
+      self_attn.linear_qkv: [0-3]
+    swap:
+      group_swap: true
+      self_attn.o_proj: [0-3]
+      mlp.experts: [0-3]
+
 plan_overrides:
   - match:
       - "*.input_layernorm"
@@ -68,9 +88,6 @@ plan_overrides:
 mixed_precision:
   enabled: false
 
-activation_checkpoint:
-  mode: "off"
-
 dataset:
   model_assets:
     chat_template: null
@@ -85,11 +102,11 @@ dataset:
     _target_: hyper_parallel.data.text.text_transform.build_text_transform
     data_type: plaintext
     text_keys: text
-    max_seq_len: 128
 
   _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
   data_path: ./output/training_demo/data/parallel_online.jsonl
   data_config:
+    max_seq_len: 128
     # Packed documents require the external global block mask accepted by the CP mask wrapper.
     create_attention_mask_in_dataloader: true
     # The online text transform already pairs input_ids[:-1] with labels[1:].
@@ -106,13 +123,6 @@ dataloader:
     attention_mode: dense
   # Online Mapping owns its deterministic sample and blend indices.
   sampler_type: single
-  data_rearrange_map: null
-  data_sharding: false
-  drop_last: true
-  use_background_prefetcher: false
-  num_workers: 0
-  pin_memory: false
-  prefetch_factor: null
 
 optimizer:
   _target_: hyper_parallel.components.optim.Muon

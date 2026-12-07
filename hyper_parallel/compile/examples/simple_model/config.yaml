@@ -57,31 +57,28 @@ compile:
 activation_checkpoint:
   # off       - save every activation (no recompute pass)
   # full      - recompute every op in the discovered blocks
-  # selective - save matmul/attention/communication ops, recompute the rest
+  # selective - recompute only the declared target modules, save the rest
   mode: full
-  selection:
-    # Omit both selectors to recompute every block. Real HF models may set
-    # source: model_adapter_safe_regions with layer_count / layer_indices.
-    source: default
+  full:
+    # Omit to recompute every block; list layer indices to narrow the scope.
+    recompute_layer: [0, 1, 2, 3]
 
 dataset:
   _target_: hyper_parallel.compile.examples.simple_model.data.build_dataset
   vocab_size: 128256
-  seq_length: 128
+  data_config:
+    max_seq_len: 128
   num_samples: 512
   seed: 42
 
 dataloader:
   _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   sampler_type: single
-  data_sharding: false
-  drop_last: true
-  num_workers: 0
-  pin_memory: false
   collate_fn:
     _target_: hyper_parallel.compile.examples.simple_model.data.build_collate_fn
   get_batch:
     _target_: hyper_parallel.compile.examples.simple_model.data.build_get_batch
+    source_type: offline
 
 checkpoint:
   save_ckpt: false

@@ -38,22 +38,36 @@ HyperParallel 进程级快恢用于在分布式训练的部分 worker 退出后�
 
 #### 由 rank 0 托管 Controller
 
-在 Trainer YAML 顶层加入 `worker_recovery`。示例 IP 应替换为其他 worker 可以访问的 rank 0 地址。
+在 Trainer YAML 顶层加入 `high_availability` / `worker_recovery`。示例 IP 应替换为其他 worker 可以访问的 rank 0 地址。
 
 ```yaml
-worker_recovery:
-  enable_worker_reboot: true
-  controller_ip: "192.168.1.10"
-  controller_port: 8000
+high_availability:
+  worker_recovery:
+    enable: true
+    controller_ip: "192.168.1.10"
+    controller_port: 8000
 ```
 
-`enable_worker_reboot` 默认关闭。指定 `controller_ip` 时，`controller_port` 默认是 `8000`。此部署模式要求 rank 0 上的 Controller 在恢复期间可用。
+`enable` 默认关闭。指定 `controller_ip` 时，`controller_port` 默认是 `8000`。此部署模式要求 rank 0 上的 Controller 在恢复期间可用。
+
+`high_availability.worker_recovery.mirror_metadata` 默认是 `true`。只有完整副本之间的 RNG、数据加载器及
+generator 状态、模型 buffer 和 module extra state 也可以共用时，才可设置为 `false`。关闭后跳过每步元信息
+通信、序列化及元信息 H2D，本地元信息以独立 CPU 快照保留，模型 buffer 的提交快照仍保留在原 device。
+rollback 直接读取本地快照；只有 repair 实际发送恢复头时才序列化并搬到 NPU。
+repair 时发送供体自身目标提交步的快照，不再读取故障 rank 的镜像。参数及优化器
+张量仍从供体的实时持久状态获取。权重互为副本不代表训练元信息可共用；存在 rank 专属数据游标或 RNG 时关闭
+此选项，可能改变恢复后的训练结果。
+
+训练状态和 extra state 在捕获层生成独立快照，再将所有权移交给元信息容器，入库时不重复深拷贝。
+repair 解码得到的快照也走同一移交路径。读取元信息时只新建外层字典，内部快照数据按只读方式复用，
+序列化前不再复制；恢复适配器在调用可变状态的加载入口前执行必要的隔离复制。
 
 #### 由 TaskD 托管 Controller
 
 ```yaml
-worker_recovery:
-  enable_worker_reboot: true
+high_availability:
+  worker_recovery:
+    enable: true
 ```
 
 由部署侧启动 Controller 和 Agent，并提供 Controller 地址和端口。框架依次查找 `PROCESSOR_ADDR`、`CONTROLLER_ADDR`、`TTP_ADDR`、`MASTER_ADDR`，端口取 `TTP_PORT`。在加载 TaskD 或 MindIO 动态库前注入这些变量。
@@ -210,7 +224,7 @@ PRELOCK 约束优化器推进。若存活 worker 已在第 9 步等待设备计�
 | `high_availability/recovery_state.py` | 绑定模型与优化器的训练张量，捕获和恢复训练元信息。 |
 | `high_availability/replica_transport.py` | 镜像元信息并分块传输恢复张量。 |
 | `high_availability/validation.py` | 集中维护快恢的配置、模型和状态接口校验规则。 |
-| `trainer/runtime/process_recovery.py` | 构造 Trainer 前调用配置校验，登记训练进度、loader 和回调，并将会话接入原训练流程。 |
+| `trainer/runtime/worker_recovery.py` | 构造 Trainer 前调用配置校验，登记训练进度、loader 和回调，并将会话接入原训练流程。 |
 
 ## 验证与排查
 

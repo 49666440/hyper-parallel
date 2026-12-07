@@ -17,6 +17,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,6 +41,13 @@ class TestQwen35Runtime(unittest.TestCase):
 
     def setUp(self) -> None:
         """Resolve a production GRPO recipe against a local hybrid identity."""
+        accelerator_patch = patch.object(
+            torch.accelerator,
+            "current_accelerator",
+            return_value=SimpleNamespace(type="npu"),
+        )
+        accelerator_patch.start()
+        self.addCleanup(accelerator_patch.stop)
         # The fixture remains alive through the test; unittest owns its cleanup.
         self.directory = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
         self.addCleanup(self.directory.cleanup)
@@ -82,7 +90,7 @@ class TestQwen35Runtime(unittest.TestCase):
         """Hybrid policy support cannot expand through an unrelated dense default."""
         cases = [
             (("algorithm", "name"), "ppo", "GRPO only"),
-            (("consistency", "enabled"), True, "consistency was removed"),
+            (("consistency", "enabled"), True, "consistency requires schema_version=1"),
             (("train", "accelerator", "tp"), 2, "tp=1"),
             (("train", "accelerator", "cp"), 2, "cp=1"),
             (("train", "accelerator", "ep"), 2, "ep=1"),

@@ -42,10 +42,10 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4RotaryEmbedding,
 )
 
-from hyper_parallel.components.functional.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.modules.moe.shared_expert import SharedExpertModule
-from hyper_parallel.components.modules.swiglu_mlp_family import swiglu_activation
+from hyper_parallel.components.modules.mlp import swiglu_activation
 from hyper_parallel.components.modules.moe.router import routing_scores, select_topk_scores
 from hyper_parallel.components.functional.sinkhorn import sinkhorn_knopps
 from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping
@@ -95,6 +95,18 @@ except ModuleNotFoundError as error:
 
 _FULL_MODEL_MODE = "full"
 _VALIDATION_CROP_MODE = "validation_crop"
+
+
+def _unpack_encoder_features(
+        routed_records: list[tuple[Any, torch.Tensor]],
+) -> tuple[list[tuple[int, int, int, int, torch.Tensor]], list[int]]:
+    """Translate encoder routing records to model image spans and row offsets."""
+    image_records = [
+        (item.batch_index, item.decoder_token_start, *item.metadata["llm_hw"], feature)
+        for item, feature in routed_records
+    ]
+    row_starts = [getattr(item, "feature_row_start", 0) for item, _ in routed_records]
+    return image_records, row_starts
 
 
 def _resolve_v41_model_mode(config: Any) -> str:
@@ -266,6 +278,7 @@ class DeepseekV41TopKRouter(nn.Module):
         self.top_k = int(config.num_experts_per_tok)
         self.scoring_func = str(config.scoring_func)
         self.routed_scaling_factor = float(config.routed_scaling_factor)
+        self.initializer_range = float(getattr(config, "initializer_range", 0.02))
         self.aux_loss_coeff = float(getattr(config, "router_aux_loss_coef", 0.0))
         if not math.isfinite(self.aux_loss_coeff) or self.aux_loss_coeff < 0:
             raise ValueError("router_aux_loss_coef must be finite and nonnegative")
@@ -834,10 +847,12 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             token_types: torch.Tensor,
             image_records: list[tuple[int, int, int, int, torch.Tensor]],
             image_sequence_start: int,
+            feature_row_starts: list[int] | None = None,
     ) -> torch.Tensor:
-        """Apply the official type-based image insertion to local CP token spans."""
+        """Insert full or contiguous partial image records into local CP token spans."""
         merged = input_embeddings.clone()
         local_end = image_sequence_start + merged.shape[1]
+        image_anchors = []
         for image_index, (batch_index, token_start, llm_height, llm_width, image_features) in enumerate(image_records):
             if not 0 <= batch_index < merged.shape[0]:
                 raise ValueError(f"image_batch_indices[{image_index}] is outside the batch")
@@ -870,13 +885,21 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
                 image_offsets = torch.arange(feature_start, feature_stop, device=token_types.device)
                 image_offsets = image_offsets[local_types == IMAGE]
                 feature_indices = image_offsets - 1 - (image_offsets - 1) // (llm_width + 1)
-                local_span[local_types == IMAGE] = image_features[feature_indices].to(merged.dtype)
+                row_start = 0 if feature_row_starts is None else feature_row_starts[image_index]
+                if row_start == 0 and image_features.shape[0] == llm_height * llm_width:
+                    local_span[local_types == IMAGE] = image_features[feature_indices].to(merged.dtype)
+                else:
+                    selected = (feature_indices >= row_start) & (feature_indices < row_start + image_features.shape[0])
+                    positions = torch.nonzero(local_types == IMAGE, as_tuple=False).flatten()[selected]
+                    local_span[positions] = image_features[feature_indices[selected] - row_start].to(merged.dtype)
             # Keep every vision parameter in the graph even when this CP rank
             # owns none of an image's token types.
             image_grad_anchor = (
                 image_features.sum() + self.image_start.sum() + self.image_end.sum() + self.image_newline.sum()
             )
-            merged = merged + image_grad_anchor.to(merged.dtype) * 0.0
+            image_anchors.append(image_grad_anchor.to(merged.dtype) * 0.0)
+        if image_anchors:
+            merged = merged + torch.stack(image_anchors).sum()
         return merged
 
     def _collect_image_records(
@@ -931,6 +954,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             encoder_parallel_inputs: Any | None = None,
     ) -> torch.Tensor:
         """Encode images and merge only records owned by this decoder rank."""
+        feature_row_starts = None
         if encoder_parallel_plan is None:
             image_records = self._collect_image_records(
                 token_types, image_inputs["pixel_values"], image_inputs["image_patch_offsets"],
@@ -942,10 +966,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             routed_records, vision_grad_anchor = encoder_parallel_plan.encode_and_route(
                 image_inputs if encoder_parallel_inputs is None else encoder_parallel_inputs,
             )
-            image_records = [
-                (item.batch_index, item.decoder_token_start, *item.metadata["llm_hw"], feature)
-                for item, feature in routed_records
-            ]
+            image_records, feature_row_starts = _unpack_encoder_features(routed_records)
         if token_types is not None and token_types.shape != input_ids.shape:
             raise ValueError("token_types must have the same shape as input_ids")
         if inputs_embeds is None:
@@ -969,6 +990,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
         if image_records:
             inputs_embeds = self._merge_image_embeddings(
                 inputs_embeds, merge_token_types, image_records, merge_start,
+                feature_row_starts=feature_row_starts,
             )
         if encoder_parallel_plan is not None and encoder_parallel_plan.active:
             anchor = (vision_grad_anchor + self.image_start.sum() + self.image_end.sum()

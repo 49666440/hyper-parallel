@@ -34,6 +34,7 @@ from hyper_parallel.core.optimizer.sharding_category import (
     build_owner_by_size,
 )
 from hyper_parallel.core.optimizer.muon_shard import (
+    _comm_device_for_group,
     _debug_param_shard_metadata,
     build_pad_ns_inputs,
     build_param_shard_metadata_for_group,
@@ -42,6 +43,7 @@ from hyper_parallel.core.optimizer.muon_shard import (
 )
 
 logger = logging.getLogger(__name__)
+
 
 # Legacy: single-coefficient quintic NS (Keller Jordan / Moonlight).
 # Same (a, b, c) applied every step; typically 5 steps.
@@ -313,6 +315,8 @@ class Muon(BaseDistributedOptimizer):
             self._build_param_shard_metadata()
         if self.hsdp_replica_count is None:
             self.hsdp_replica_count = self._auto_deduce_replica_count()
+        # Retain the original cache if graph binding has to roll back.
+        self._split_sub_pg_cache = self._split_sub_pg_cache.copy()
         self._split_replicate_groups()
         self._build_hsdp_batch()
         self._build_param_broadcast_info()
@@ -524,6 +528,53 @@ class Muon(BaseDistributedOptimizer):
             self.shard_assignments_by_group[group_idx] = shard_hsdp_assignments
             self.shard_params_by_group[group_idx] = shard_params
 
+    @staticmethod
+    def _update_muon_momentum_foreach(
+            grads: List[torch.Tensor],
+            bufs: List[torch.Tensor],
+            momentum1: float,
+            momentum2: float,
+            nesterov: bool,
+            mode: str,
+    ) -> List[torch.Tensor]:
+        """Apply the built-in momentum formula in homogeneous foreach regions."""
+        if mode not in ("vanilla", "legacy"):
+            raise ValueError(
+                "Muon._update_muon_momentum_mode must be 'vanilla' or 'legacy', "
+                f"got {mode!r}"
+            )
+
+        # NPU mixed-dtype foreach may round BF16 differently from homogeneous
+        # calls. Swap and HSDP can change list boundaries, so keep each foreach
+        # region homogeneous while preserving the original parameter order.
+        foreach_groups = defaultdict(list)
+        for index, (grad, buffer) in enumerate(zip(grads, bufs)):
+            key = (grad.device, grad.dtype, buffer.device, buffer.dtype)
+            foreach_groups[key].append(index)
+
+        local_us = list(grads)
+        # PyTorch exposes foreach operators only through underscore-prefixed APIs.
+        # pylint: disable=protected-access
+        for indices in foreach_groups.values():
+            grouped_grads = [grads[index] for index in indices]
+            grouped_bufs = [bufs[index] for index in indices]
+            if mode == "vanilla":
+                # Match vanilla Muon while folding Nesterov into one lerp.
+                update_momentum = momentum1 ** 2 if nesterov else momentum1
+                grouped_us = torch._foreach_lerp(grouped_grads, grouped_bufs, weight=update_momentum)
+                torch._foreach_lerp_(grouped_bufs, grouped_grads, weight=1 - momentum2)
+            else:
+                grouped_us = torch._foreach_add(grouped_grads, grouped_bufs, alpha=momentum1)
+                torch._foreach_mul_(grouped_bufs, momentum2)
+                torch._foreach_add_(grouped_bufs, grouped_grads)
+                if nesterov:
+                    torch._foreach_mul_(grouped_us, momentum1)
+                    torch._foreach_add_(grouped_us, grouped_grads)
+            for index, update in zip(indices, grouped_us):
+                local_us[index] = update
+        # pylint: enable=protected-access
+        return local_us
+
     def _update_muon_momentum(
             self,
             group: Dict[str, Any],
@@ -566,36 +617,19 @@ class Muon(BaseDistributedOptimizer):
             param_updates = dict(zip(valid_params, custom_updates))
             return param_updates
 
-        if self._update_muon_momentum_mode == "vanilla":
-            # Match vanilla implementation in Muon paper & PyTorch implementation:
-            # m_for_update = (1 - momentum1) * grad + momentum1 * m_old
-            # m_new = (1 - momentum2) * grad + momentum2 * m_old
-            # Fold the Nesterov interpolation into one lerp with momentum1 squared.
-            # pylint: disable=protected-access
-            update_momentum = momentum1 ** 2 if group["nesterov"] else momentum1
-            local_us = torch._foreach_lerp(grads, bufs, weight=update_momentum)
-            torch._foreach_lerp_(bufs, grads, weight=1 - momentum2)
-        elif self._update_muon_momentum_mode == "legacy":
-            # Match muon_update_core():
-            # m_for_update = grad + momentum1 * m_old
-            # m_new = grad + momentum2 * m_old
-            # pylint: disable=protected-access
-            local_us = torch._foreach_add(grads, bufs, alpha=momentum1)
+        local_us = self._update_muon_momentum_foreach(
+            grads,
+            bufs,
+            momentum1,
+            momentum2,
+            group["nesterov"],
+            self._update_muon_momentum_mode,
+        )
 
-            torch._foreach_mul_(bufs, momentum2)
-            torch._foreach_add_(bufs, grads)
-
-            if group["nesterov"]:
-                torch._foreach_mul_(local_us, momentum1)
-                torch._foreach_add_(local_us, grads)
-        else:
-            raise ValueError(
-                "Muon._update_muon_momentum_mode must be 'vanilla' or 'legacy', "
-                f"got {self._update_muon_momentum_mode!r}"
-            )
-
-        if local_us[0].dtype != torch.bfloat16:
-            local_us = [update.to(torch.bfloat16) for update in local_us]
+        local_us = [
+            update if update.dtype == torch.bfloat16 else update.to(torch.bfloat16)
+            for update in local_us
+        ]
 
         param_updates = dict(zip(valid_params, local_us))
         return param_updates
@@ -814,7 +848,7 @@ class Muon(BaseDistributedOptimizer):
             )
 
         for reshaped_input in reshaped_inputs:
-            if reshaped_input.untyped_storage().data_ptr() != working_input.untyped_storage().data_ptr():
+            if reshaped_input.untyped_storage() is not working_input.untyped_storage():
                 raise ValueError("reshape_fn must return views that share storage with the working NS input tensor")
 
         return working_input, reshaped_inputs
@@ -836,10 +870,15 @@ class Muon(BaseDistributedOptimizer):
         _, reshaped_inputs = self._reshape_ns_input(param, working_input)
 
         def restore_view_updates(updates: List[torch.Tensor], output: torch.Tensor) -> None:
-            """Write reshaped NS updates back into the views and the working input."""
+            """Write reshaped NS updates back into the views and the working input.
+
+            Args:
+                updates: Reshaped Newton-Schulz updates.
+                output: Working buffer receiving the final update.
+            """
             for reshaped_input, update in zip(reshaped_inputs, updates):
                 reshaped_input.copy_(update.contiguous().view_as(reshaped_input))
-            if output.untyped_storage().data_ptr() != working_input.untyped_storage().data_ptr():
+            if output.untyped_storage() is not working_input.untyped_storage():
                 output.copy_(working_input)
 
         return working_input, NSInputTransform(tensors=reshaped_inputs, restore=restore_view_updates)
@@ -1028,7 +1067,7 @@ class Muon(BaseDistributedOptimizer):
         for param in p_list:
             update = ns_inputs[param].view(state["origin_shapes"][param])
             working_input = state["working_inputs"][param]
-            if working_input.untyped_storage().data_ptr() != update.untyped_storage().data_ptr():
+            if working_input.untyped_storage() is not update.untyped_storage():
                 update.copy_(working_input)
             state["restored"][param] = update
         return state["restored"]
@@ -1103,9 +1142,7 @@ class Muon(BaseDistributedOptimizer):
 
         for p in p_list:
             reshaped_update = ns_inputs[p].view(state["origin_shapes"][p])
-
-            if (state["working_inputs"][p].untyped_storage().data_ptr()
-                    != reshaped_update.untyped_storage().data_ptr()):
+            if state["working_inputs"][p].untyped_storage() is not reshaped_update.untyped_storage():
                 reshaped_update.copy_(state["working_inputs"][p])
             state["restored"][p] = reshaped_update
 
@@ -1124,6 +1161,12 @@ class Muon(BaseDistributedOptimizer):
         weight_decay = group["weight_decay"]
         shard_sizes, local_coords, shard_pgs, total_shard_size = self._get_shard_info(hsdp_assign)
         device = to_local_if_dtensor(valid_params[0].data).device
+        # The relay broadcast runs on the shard groups' backend; with CPU
+        # offload the parameter locals are on host, so stage the pack buffers
+        # on the first real shard group's device instead.
+        first_pg = next((pg for pg in shard_pgs if pg is not None), None)
+        if first_pg is not None:
+            device = _comm_device_for_group(first_pg, device)
 
         coord_groups: Dict[Tuple[int, ...], List[torch.nn.Parameter]] = defaultdict(list)
         for p in valid_params:
@@ -1183,6 +1226,10 @@ class Muon(BaseDistributedOptimizer):
 
                 local_param = to_local_if_dtensor(p.data)
                 all_local_params.append(local_param)
+                if update_to_apply.device != local_param.device:
+                    # CPU offload: updates were broadcast on the accelerator
+                    # while the parameter local lives on host.
+                    update_to_apply = update_to_apply.to(local_param.device)
                 all_update_shards.append(update_to_apply.view(local_param.shape))
 
         if not all_local_params:

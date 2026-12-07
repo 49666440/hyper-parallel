@@ -74,6 +74,45 @@ class TestConfigOverrides(unittest.TestCase):
             yaml_path.write_text(_SAMPLE_YAML.format(module=__name__), encoding="utf-8")
             return parse_training_args([str(yaml_path), *overrides])
 
+    def test_worker_recovery_defaults_and_overrides(self) -> None:
+        """Resolve the nested recovery switch and Controller endpoint overrides."""
+        config = self._parse()
+        self.assertFalse(config.high_availability.worker_recovery.enable)
+        self.assertTrue(config.high_availability.worker_recovery.mirror_metadata)
+        config = self._parse(
+            "--high_availability.worker_recovery.enable=true",
+            "--high_availability.worker_recovery.controller_ip=127.0.0.1",
+            "--high_availability.worker_recovery.controller_port=18000",
+        )
+        recovery = config.high_availability.worker_recovery
+        self.assertTrue(recovery.enable)
+        self.assertEqual(recovery.controller_ip, "127.0.0.1")
+        self.assertEqual(recovery.controller_port, 18000)
+        self.assertEqual(config.to_dict()["high_availability"]["worker_recovery"], {
+            "enable": True, "controller_ip": "127.0.0.1", "controller_port": 18000,
+            "mirror_metadata": True,
+        })
+        config = self._parse("--high_availability.worker_recovery.mirror_metadata=false")
+        self.assertFalse(config.high_availability.worker_recovery.mirror_metadata)
+
+    def test_worker_recovery_yaml(self) -> None:
+        """Parse nested recovery YAML and preserve the default Controller port."""
+        recovery_yaml = """high_availability:
+  worker_recovery:
+    enable: true
+    controller_ip: 127.0.0.1
+    mirror_metadata: false
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yaml_path = Path(tmpdir) / "train.yaml"
+            yaml_path.write_text(
+                _SAMPLE_YAML.format(module=__name__) + recovery_yaml, encoding="utf-8"
+            )
+            config = parse_training_args([str(yaml_path)])
+        self.assertTrue(config.high_availability.worker_recovery.enable)
+        self.assertFalse(config.high_availability.worker_recovery.mirror_metadata)
+        self.assertEqual(config.high_availability.worker_recovery.controller_port, 8000)
+
     def test_reads_yaml_without_overrides(self) -> None:
         """YAML values survive, and the callable default is filled in."""
         config = self._parse()
@@ -97,6 +136,18 @@ class TestConfigOverrides(unittest.TestCase):
         self.assertFalse(self._parse().training.defer_microbatch_metrics)
         config = self._parse("--training.defer_microbatch_metrics=true")
         self.assertTrue(config.training.defer_microbatch_metrics)
+
+    def test_removed_activation_swap_root_field_is_rejected(self) -> None:
+        """Standalone activation swap is no longer a Trainer configuration field."""
+        for value in ("none", "attention"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmpdir:
+                yaml_path = Path(tmpdir) / "train.yaml"
+                yaml_path.write_text(
+                    _SAMPLE_YAML.format(module=__name__) + f"\nactivation_swap: {value}\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ConfigResolutionError, "activation_swap"):
+                    parse_training_args([str(yaml_path)])
 
     def test_scalar_overrides_are_coerced(self) -> None:
         """Scalar overrides are coerced against the declared annotations."""

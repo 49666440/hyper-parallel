@@ -63,25 +63,26 @@ below).
   rebuilt during backward instead of being held across the whole step
 - Reuses the dynamic-graph configuration vocabulary
   (`hyper_parallel/trainer/config` `activation_checkpoint:` section):
-  `mode: off / full / selective` maps to `ac_mode`, a
-  `selection.source=model_adapter_safe_regions` block contributes its
-  `layer_count` / `layer_indices` selectors, and `swap_inputs` /
-  `allow_cache_entry_mutation` are ignored with a warning (no eager
-  checkpoint cache exists in graph mode)
+  `mode: off / full / selective` maps to `ac_mode` (graph mode rejects
+  `hybrid`, which has no one-policy-per-scope equivalent), the full-mode
+  `recompute_layer` selector becomes `ac_layer_indices`, and the selective
+  `recompute` module/region targets become `ac_selective_recompute_*`, so
+  graph selective recomputes the same modules as the eager path.
+  `swap_inputs` / `allow_cache_entry_mutation` are ignored with a warning (no
+  eager checkpoint cache exists in graph mode), and `selective.swap` /
+  `full.exclude_region` save/swap regions are not supported yet and are
+  ignored with a warning
 - The recompute scope and the per-layer boundary units are the discovered
   transformer blocks — the same HuggingFace-marker discovery the eager path
   requires — so a model is AC-eligible in both modes under the same
   contract. Nodes outside the blocks (embedding, head, the `train_fn` loss
-  chain) always stay saved, and the adapter's `RecomputePolicy`
-  (`model_adapter_safe_regions`) narrows the selected blocks to its region
-  patterns with `exclude_patterns` pulled back out of the recompute. `full`
-  with the default selection upgrades to that policy automatically,
-  matching the eager path, and its `on_applied` runtime hook runs before
-  tracing
-- `"full"` recomputes every scoped node; `"selective"` saves the shared
-  compute/communication operator set from
-  `hyper_parallel/distributed/activation_checkpoint.py` (matmuls, attention,
-  collectives) and recomputes the rest
+  chain) always stay saved. For `full`, without a selector every discovered
+  block recomputes; `ac_layer_count` / `ac_layer_indices` narrow the scope to
+  the chosen blocks. For `selective`, only the declared target modules
+  recompute
+- `"full"` recomputes every scoped node; `"selective"` recomputes every node
+  inside the declared target modules and saves everything else, matching the
+  eager module/region wrapping semantics
 - Always saved regardless of mode: RNG ops (the graph cannot replay random
   state), in-place mutations, their forward consumers, and the mutated
   tensor's forward readers, SymInt scalars, and nodes read forward across a
@@ -99,13 +100,22 @@ Trainer configuration (graph mode reuses the eager section):
 
 ```yaml
 activation_checkpoint:
-  mode: full            # off (default) / full / selective
-  selection:
-    source: model_adapter_safe_regions
-    layer_count: 8      # or layer_indices: [0, 2, 4]
+  mode: full            # off (default) / full / selective (hybrid is rejected)
+  full:
+    recompute_layer: [0, 1, 2, 3]   # projected to ac_layer_indices
+# or, matching the eager selective targets:
+# mode: selective
+# selective:
+#   recompute:
+#     mlp: [0, 1]      # layer-relative module targets -> ac_selective_recompute_regions
+#     norm: [2]
 ```
 
-Or drive it directly: `PassConfig(ac_mode="selective", ac_layer_count=8)`.
+`full.recompute_layer` follows the trainer schema (integer indices and closed
+ranges such as `"1-3"`); graph mode consumes the normalized indices.
+
+Or drive it directly: `PassConfig(ac_mode="full", ac_layer_count=8)` or
+`PassConfig(ac_mode="selective", ac_selective_recompute_regions=[("mlp", [0, 1])])`.
 Layer selectors require the model to advertise the HuggingFace
 `gradient_checkpointing` marker on a repeated block container (the same
 contract as the eager path).
@@ -260,6 +270,60 @@ pass_config = PassConfig(
     inductor_configs={"reorder_for_peak_memory": True},  # optional overrides
 )
 ```
+
+The terminal pass may also use torch_npu's DVM Inductor backend. DVM graph
+mode is only declared for **torch >= 2.10** and requires
+`TORCHINDUCTOR_NPU_BACKEND=dvm` to be set **before** `torch`, `torch_npu`, or
+`hyper_parallel` are imported:
+
+```bash
+export TORCHINDUCTOR_NPU_BACKEND=dvm
+export TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_dvm   # optional
+```
+
+```python
+pass_config = PassConfig(inductor_mode="regional", inductor_backend="dvm")
+```
+
+```yaml
+compile:
+  enabled: true
+  use_joint_graph: true
+  dvm: true            # projects to inductor_mode="regional" + backend="dvm"
+```
+
+`compile.dvm` is joint-graph only: the trainer rejects it unless
+`compile.enabled` and `compile.use_joint_graph` are both true.
+
+- `regional` is the supported pairing: collectives, the FSDP reshard storage
+  free, and `ao::` offload transfers stay eager region boundaries, so DVM
+  fuses compute runs without absorbing communication scheduling. `full` is
+  accepted but not recommended: it also tags collectives, which DVM usually
+  falls back on.
+- `TORCHINDUCTOR_NPU_BACKEND=dvm` selects the backend at `torch_npu` import
+  time; it cannot be switched per `GraphCompiler` after the process started.
+  `GraphCompiler.compile()` validates the loaded backend before tracing or
+  partitioning so a misconfigured run fails on a retry-safe state.
+- DVM only fuses the operators in its own registry (pointwise, reduce,
+  matmul, casts). Unsupported operators fall back to the regular NPU
+  Inductor/MLIR path; fallback groups need `torch_mlir`, and collectives
+  remain eager in `regional` mode.
+- `standalone_compile` forces `autotune_at_compile_time=True`, but torch_npu
+  registers the DVM import only in the autotune call block, which runs after
+  kernel definitions. HyperParallel hoists `from torch_npu._inductor import dvm`
+  into the autotune defs header so DVM builder decorators can resolve `dvm`.
+  The same scope starts with torch's `AsyncCompile`, which lacks the NPU
+  `import_fx` used by MLIR fallback kernels; HyperParallel rebinds it to
+  torch_npu's `CustomAsyncCompile`. This workaround depends on private
+  torch_npu modules: if they or `CustomAsyncCompile` are missing,
+  HyperParallel logs a warning and leaves that part of the codegen unpatched.
+- On torch 2.7 / 2.9, graph-mode DVM is unavailable because
+  `torch.fx.passes.regional_inductor` does not exist. Use eager DVM instead
+  (`TORCH_NPU_LAZY_FUSION=True`, with `inductor_mode="off"`), or upgrade to
+  torch >= 2.10.
+- Dynamic joint graphs are supported by the same constraints as Inductor
+  compilation; symbolic matmul/reduce shapes are subject to DVM's own
+  per-operator rules and must be validated on the target SoC.
 
 **FsdpOverlapPass** (independent FSDP graph controls):
 
@@ -441,7 +505,7 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
 | FSDP / DDP / HSDP | Implemented | `FSDPPass`; `PassConfig.dp_mode` selects the mode |
 | PP | Implemented | `PpPass` + `pp_schedule` (`gpipe` / `1f1b` / `interleaved_1f1b` / `vpp`), including VPP via `pp_chunks > 1`; pure PP and the PP+FSDP / PP+DDP hybrid (2-D `(pp, DP)` mesh) |
 | TP (+ SP / LP) | Via `mesh_context` | TP collectives are baked into automodel boundary forwards; graph mode reuses the mesh |
-| Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective`); reuses the eager `activation_checkpoint` config (mode, safe-region selection) |
+| Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective`); reuses the eager `activation_checkpoint` config (full-mode layer selector, selective recompute targets) |
 | Activation offload | Implemented | `CpuOffloadPass`; reuses the dynamic `activation_swap: attention` config, offloads saved attention activations to host with a largest-first budget |
 | PP + HSDP / PP + TP | Planned | HSDP needs a 3-D mesh; TP-in-stage needs per-stage TP collectives in the graph |
 | EP | Implemented (limited) | Expert parameters shard over the `edp_shard` axis and optionally gradient-reduce over `edp_replicate`; requires a `MeshContext` with `fsdp_moe_mesh`, `fsdp_enabled=True`, and `PP=1`. CP is supported (it joins the expert data-parallel domain); dense HSDP may compose with expert EDP replication |
@@ -513,7 +577,9 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
   `torch.fx.passes.regional_inductor` (newer than 2.9; the supported 2.6 /
   2.7 / 2.9 builds do not). On older builds the pass logs a warning, leaves
   the graph untouched and records `inductor_compiled="unavailable"` instead of
-  raising. Compiled regions are keyed to the traced static input shapes —
+  raising. This is also why graph-mode DVM is declared only for torch >= 2.10:
+  a requested DVM backend raises on older builds instead of silently using
+  eager fallback. Compiled regions are keyed to the traced static input shapes —
   exactly like stock
   `torch.compile` static tracing; dynamic-shape graphs keep working (Inductor
   compiles the symbolic graph with its own guards), but the combination is
@@ -521,8 +587,8 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
   `GraphCompiler` (independent of Inductor).
 - **Compilation is not idempotent**: the partitioning passes mutate the live
   model in place, so `GraphCompiler.compile` may only be called once — a
-  second call silently re-traces the already-partitioned model and yields an
-  incorrect graph (it does not raise; guard the call site yourself).
+  second call raises instead of silently re-tracing the already-partitioned
+  model.
 - **Requires torch with a patched autograd engine** for joint-graph capture.
   On stock torch the backward half is annotated structurally instead (see
   `_annotate_autograd_backward` in `tracer/graph_tracer.py`).

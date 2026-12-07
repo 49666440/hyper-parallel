@@ -23,10 +23,11 @@ from typing import Any, List, Literal, Optional
 
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
-from hyper_parallel.high_availability.config import RecoveryConfig
+from hyper_parallel.high_availability.config import HighAvailabilityConfig
 from hyper_parallel.components.ops.catalog import builtin_registry
 
 from hyper_parallel.trainer.config.data import DataLoaderConfig, DatasetConfig
+from hyper_parallel.auto_parallel.hyper_offload.api.config import HyperOffloadConfig
 from hyper_parallel.trainer.config.optimization import (
     MixedPrecisionConfig,
     OptimizerConfig,
@@ -69,10 +70,8 @@ class TrainerConfig:
     mixed_precision: MixedPrecisionConfig = field(
         default_factory=MixedPrecisionConfig
     )
-    activation_checkpoint: ActivationCheckpointConfig = field(
-        default_factory=ActivationCheckpointConfig
-    )
-    activation_swap: Literal["none", "attention"] = "none"
+    activation_checkpoint: Optional[ActivationCheckpointConfig] = None
+    hyper_offload: HyperOffloadConfig = field(default_factory=HyperOffloadConfig)
     compile: CompileConfig = field(default_factory=CompileConfig)
 
     # data
@@ -81,13 +80,14 @@ class TrainerConfig:
     packed_sequence: Optional[Any] = None
 
     checkpoint: CheckpointingConfig = field(default_factory=CheckpointingConfig)
-    worker_recovery: Optional[RecoveryConfig] = None
+    high_availability: HighAvailabilityConfig = field(default_factory=HighAvailabilityConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     model_integration: ModelIntegrationConfig = field(default_factory=ModelIntegrationConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     wandb: WandbConfig = field(default_factory=WandbConfig)
     profiler: ProfilingConfig = field(default_factory=ProfilingConfig)
     stress_detect: StressDetectConfig = field(default_factory=StressDetectConfig)
+    dry_run: Optional[Any] = None
     magi: Optional[Any] = None
     peft: Optional[Any] = None
     ops: dict[str, str] = field(default_factory=dict)
@@ -98,9 +98,26 @@ class TrainerConfig:
         if (
             self.compile.enabled
             and not self.compile.selects_graph_compiler()
+            and self.activation_checkpoint is not None
+            and self.activation_checkpoint.mode != "off"
+        ):
+            raise ValueError(
+                "compile.enabled=true is not supported with activation_checkpoint.mode="
+                f"{self.activation_checkpoint.mode}"
+            )
+        if (
+            self.compile.enabled
+            and not self.compile.selects_graph_compiler()
             and self.accelerator.pp_size > 1
         ):
             raise ValueError("compile is not supported together with pipeline parallelism")
+        if self.hyper_offload.enable:
+            if self.compile.enabled or self.accelerator.pp_size > 1:
+                raise ValueError("hyper_offload requires eager training without pipeline parallelism")
+            checkpoint = self.activation_checkpoint
+            if (checkpoint is not None and checkpoint.mode in ("selective", "hybrid")
+                    and checkpoint.selective is not None and checkpoint.selective.swap_regions):
+                raise ValueError("hyper_offload cannot be combined with activation swapping")
         reduce_dtype = self.fsdp_config.mix_precision.reduce_dtype
         if self.optimizer.fp32_main_params and reduce_dtype != "float32":
             raise ValueError(

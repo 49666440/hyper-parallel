@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.components.modules.engram import local_token_mask
+from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.distributed.expert_parallel.experts import (
     bind_local_expert_forward,
     ep_routed_forward,
@@ -101,9 +102,15 @@ def _configure_router_statistics(gate: Any, mesh: Any, tp_mesh: Any, cp_mesh: An
         axis.get_group() for axis in (cp_mesh, tp_mesh)
         if axis is not None and axis.size() > 1
     )
+    # A local compute region can receive a TP submesh. Bias counts cover the
+    # entire data batch, so recover its DP axes from the job mesh.
+    statistics_mesh = mesh
+    if isinstance(mesh, DeviceMesh) and mesh.root_mesh is not None:
+        statistics_mesh = mesh.root_mesh
+    mesh_axes = statistics_mesh.mesh_dim_names or () if statistics_mesh is not None else ()
     dp_groups = tuple(
-        mesh[name].get_group() for name in (mesh.mesh_dim_names if mesh is not None else ())
-        if name in ("dp", "dp_replicate", "dp_shard") and mesh[name].size() > 1
+        statistics_mesh[name].get_group() for name in mesh_axes
+        if name in ("dp", "dp_replicate", "dp_shard") and statistics_mesh[name].size() > 1
     )
     gate.expert_bias_update_groups = dp_groups + sequence_groups
     return sequence_groups
@@ -255,7 +262,7 @@ def deepseek_v41_ep_compute_fn(
 
     Args:
         module: V4.1 MoE block exposing gate, experts, and shared_experts.
-        mesh: Full mesh supplying data-parallel bias statistics groups.
+        mesh: Region mesh whose root supplies data-parallel bias statistics groups.
         tp_mesh: Tensor-parallel mesh used to align router metadata and statistics.
         cp_mesh: Context-parallel mesh supplying token-partition statistics groups.
         ep_mesh: Expert-parallel mesh owning the routed experts.
@@ -381,7 +388,7 @@ def deepseek_v41_megamoe_compute_fn(
 
     Args:
         module: V4.1 MoE block with the MegaMoe expert replacement.
-        mesh: Full mesh supplying data-parallel bias statistics groups.
+        mesh: Region mesh whose root supplies data-parallel bias statistics groups.
         tp_mesh: Tensor-parallel mesh used to align router metadata and statistics.
         cp_mesh: Context-parallel mesh supplying token-partition statistics groups.
         ep_mesh: Expert-parallel mesh owning the routed experts, or None for EP=1.
@@ -482,84 +489,4 @@ def deepseek_v41_megamoe_compute_fn(
     return text_compute_fn
 
 
-@local_compute
-def deepseek_v41_engram_compute_fn(
-        *,
-        module: Any,
-        mesh: Any,
-        tp_mesh: Any,
-        cp_mesh: Any,
-        ep_mesh: Any,
-) -> Callable:
-    """Build the sparse EP-row lookup with CP/TP sequence alignment."""
-    del mesh
-    require_attrs(
-        module,
-        "hash_mapping",
-        "embed",
-        "parallel_forward",
-        owner="DeepSeek-V4.1 Engram EP",
-    )
-    ep_group = None if ep_mesh is None else ep_mesh.get_group("ep")
-    ep_size = 1 if ep_mesh is None else ep_mesh["ep"].size()
-    ep_rank = 0 if ep_mesh is None else ep_mesh.get_local_rank("ep")
-    cp_group = None if cp_mesh is None else cp_mesh.get_group()
-    cp_size = 1 if cp_mesh is None else cp_mesh.size()
-    cp_rank = 0 if cp_mesh is None else cp_mesh.get_local_rank()
-    tp_size = 1 if tp_mesh is None else tp_mesh.size()
-    tp_rank = 0 if tp_mesh is None else tp_mesh.get_local_rank()
-
-    def compute_fn(
-            module: Any,
-            hidden_states: torch.Tensor,
-            input_ids: torch.Tensor,
-            segment_starts: torch.Tensor | None = None,
-            token_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Route hash-row requests and run the exact V4.1 fusion.
-
-        Args:
-            module: Active Engram module.
-            hidden_states: TP-local decoder hidden rows.
-            input_ids: CP-local token IDs.
-            segment_starts: Optional packed sequence boundaries.
-            token_mask: CP-local mask selecting Engram updates.
-        """
-        from hyper_parallel.components.modules.engram.host_engram_table import (  # pylint: disable=C0415
-            HostEngramTable,
-        )
-        if isinstance(module.embed, HostEngramTable):
-            ids = module._aligned_hash_ids(  # pylint: disable=protected-access
-                hidden_states, input_ids, segment_starts, token_mask,
-                cp_group=cp_group, cp_rank=cp_rank, cp_size=cp_size,
-                tp_rank=tp_rank, tp_size=tp_size,
-            )
-            fused = module._fuse(hidden_states, module.embed(ids))  # pylint: disable=protected-access
-            if token_mask is None:
-                return fused
-            return torch.where(
-                token_mask.to(torch.bool).unsqueeze(-1).unsqueeze(-1),
-                fused, hidden_states,
-            )
-        if ep_size > 1:
-            return module.parallel_forward(
-                hidden_states, input_ids, segment_starts, token_mask,
-                ep_group=ep_group, ep_rank=ep_rank, ep_size=ep_size,
-                cp_group=cp_group, cp_rank=cp_rank, cp_size=cp_size,
-                tp_rank=tp_rank, tp_size=tp_size,
-            )
-        hash_ids = module._aligned_hash_ids(  # pylint: disable=protected-access
-            hidden_states, input_ids, segment_starts, token_mask,
-            cp_group=cp_group, cp_rank=cp_rank, cp_size=cp_size,
-            tp_rank=tp_rank, tp_size=tp_size,
-        )
-        fused = module._fuse(hidden_states, module.embed(hash_ids))  # pylint: disable=protected-access
-        mask = local_token_mask(token_mask, hidden_states, tp_rank=tp_rank, tp_size=tp_size)
-        return fused if mask is None else torch.where(
-            mask.to(torch.bool).unsqueeze(-1).unsqueeze(-1), fused, hidden_states,
-        )
-
-    return compute_fn
-
-
-__all__ = ["deepseek_v41_engram_compute_fn", "deepseek_v41_ep_compute_fn", "deepseek_v41_megamoe_compute_fn"]
+__all__ = ["deepseek_v41_ep_compute_fn", "deepseek_v41_megamoe_compute_fn"]

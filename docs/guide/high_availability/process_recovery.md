@@ -37,22 +37,38 @@ When deploying across nodes, the physical placement of replicas determines which
 
 #### Controller Hosted by Rank 0
 
-Add `worker_recovery` at the top level of the Trainer YAML. Replace the example IP with a rank 0 address that the other workers can reach.
+Add `high_availability` at the top level of the Trainer YAML and configure its `worker_recovery` section. Replace the example IP with a rank 0 address that the other workers can reach.
 
 ```yaml
-worker_recovery:
-  enable_worker_reboot: true
-  controller_ip: "192.168.1.10"
-  controller_port: 8000
+high_availability:
+  worker_recovery:
+    enable: true
+    controller_ip: "192.168.1.10"
+    controller_port: 8000
 ```
 
-`enable_worker_reboot` defaults to `false`. When `controller_ip` is set, `controller_port` defaults to `8000`. This mode requires the Controller on rank 0 to remain available during recovery.
+`enable` defaults to `false`. When `controller_ip` is set, `controller_port` defaults to `8000`. This mode requires the Controller on rank 0 to remain available during recovery.
+
+`high_availability.worker_recovery.mirror_metadata` defaults to `true`. Set it to `false` only when full
+replicas can also share RNG, data-loader/generator state, model buffers and module extra state. This skips
+per-step metadata communication, serialization and metadata H2D transfers. Local committed metadata remains
+as independent CPU snapshots; committed model buffers stay on their original device. Rollback reads these
+snapshots directly, and serialization/H2D occurs only when a repair header must be sent. During repair, the donor sends
+its own exact-step snapshot instead of a mirrored snapshot belonging to the failed rank. Parameters and
+optimizer tensors still come from the live donor. Replicated weights alone do not imply interchangeable
+training metadata; disabling this option with rank-specific data or RNG can change training results.
+
+Capture creates independent training/extra-state snapshots and transfers their ownership to the metadata
+bank without another deep copy. Decoded repair snapshots use the same ownership path. Metadata reads only
+create outer dictionaries and borrow the nested snapshot data read-only. Serialization does not require
+another copy; restore adapters isolate values at their load boundaries before handing them to mutable consumers.
 
 #### Controller Hosted by TaskD
 
 ```yaml
-worker_recovery:
-  enable_worker_reboot: true
+high_availability:
+  worker_recovery:
+    enable: true
 ```
 
 The deployment starts the Controller and Agent and supplies the Controller address and port. HyperParallel checks `PROCESSOR_ADDR`, `CONTROLLER_ADDR`, `TTP_ADDR`, and `MASTER_ADDR` in that order and reads the port from `TTP_PORT`. Set these variables before loading the TaskD or MindIO shared libraries.
@@ -207,7 +223,7 @@ The data loader and each object in `replica_providers` must implement `state_dic
 | `high_availability/recovery_state.py` | Binds model and optimizer tensors and captures and restores training metadata. |
 | `high_availability/replica_transport.py` | Mirrors metadata and transfers recovery tensors in chunks. |
 | `high_availability/validation.py` | Defines recovery checks for configuration, materialized models, and state providers. |
-| `trainer/runtime/process_recovery.py` | Invokes configuration checks before Trainer construction, registers progress, loaders, and callbacks, and connects the session to training. |
+| `trainer/runtime/worker_recovery.py` | Invokes configuration checks before Trainer construction, registers progress, loaders, and callbacks, and connects the session to training. |
 
 ## Validation and Troubleshooting
 

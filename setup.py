@@ -185,8 +185,8 @@ class BuildPy(build_py):
                 )
             else:
                 shutil.copytree(
-                    os.path.join(native_payload, "data", "indexed"),
-                    os.path.join(target_lib_dir, "data", "indexed"),
+                    os.path.join(native_payload, "data", "offline"),
+                    os.path.join(target_lib_dir, "data", "offline"),
                     dirs_exist_ok=True,
                 )
                 logger.info("Copied optional native payload from %s", native_payload)
@@ -263,6 +263,8 @@ if __name__ == '__main__':
                 'generated/*.json', 'generated/*.diff',
             ],
             'hyper_parallel.models.deepseek_v41.tools': ['*.sh', '*.yaml', '*.md'],
+            'hyper_parallel.tools.dryrun': ['README.md'],
+            'hyper_parallel.tools.dryrun.examples': ['*.yaml'],
             'hyper_parallel.auto_parallel': ['op_profiles/*.yaml', 'op_records.yaml'],
             'hyper_parallel.models.deepseek_v3': ['recipes/*.yaml'],
             'hyper_parallel.auto_parallel.sapp_nd.memory_estimation': [

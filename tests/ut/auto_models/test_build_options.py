@@ -15,15 +15,20 @@
 """Stage-1 tests: build options surface, Trainer re-export identity, boundaries."""
 # pylint: disable=wrong-import-position
 
-import os
+import runpy
 import subprocess
 import sys
 import unittest
+from unittest.mock import Mock, patch
 from dataclasses import fields
 from pathlib import Path
 
 import torch
 
+import hyper_parallel.models as auto_models
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
+from hyper_parallel.trainer import config as trainer_config
+from hyper_parallel.models import api, build_options
 from hyper_parallel.models.build_options import (
     CompileConfig,
     FSDP2Config,
@@ -31,8 +36,83 @@ from hyper_parallel.models.build_options import (
     ModelBuildOptions,
     normalize_build_options,
 )
+from hyper_parallel.trainer.config.parallelism import ActivationCheckpointConfig
+
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+class TestDeviceDiscovery(unittest.TestCase):
+    """CUDA compatibility shims must not change the native accelerator type."""
+
+    def test_cuda_availability_requires_compiled_backend(self) -> None:
+        """An NPU shim may report CUDA availability on a CPU/NPU Torch build."""
+        cases = ((False, True, False), (True, True, True), (True, False, False), (False, False, False))
+        for compiled, available, expected in cases:
+            with self.subTest(compiled=compiled, available=available), \
+                    patch.object(torch.backends.cuda, "is_built", return_value=compiled), \
+                    patch.object(torch.cuda, "is_available", return_value=available):
+                actual = build_options._cuda_is_available()
+                self.assertEqual(actual, expected, f"CUDA availability={actual}, expected={expected}")
+
+    def test_selects_device_namespace_and_current_id(self) -> None:
+        """Prefer CUDA, then NPU, with CPU as the fallback."""
+        for cuda, npu, expected in ((True, True, "cuda"), (False, True, "npu"), (False, False, "cpu")):
+            with self.subTest(device=expected), patch.multiple(
+                build_options, IS_CUDA_AVAILABLE=cuda, IS_NPU_AVAILABLE=npu,
+            ):
+                self.assertEqual(build_options.get_device_type(), expected)
+        device = Mock(current_device=Mock(return_value=3))
+        with patch.object(build_options, "get_device_type", return_value="cpu"), patch.object(torch, "cpu", device):
+            self.assertEqual(build_options.get_device_id(), 3)
+        with patch.object(build_options, "get_device_type", return_value="missing_device"):
+            self.assertIs(build_options.get_torch_device(), torch.cuda)
+
+    def test_import_without_optional_npu_package(self) -> None:
+        """Permit import when the NPU wheel is unavailable."""
+        with patch.dict(sys.modules, {"torch_npu": None}):
+            namespace = runpy.run_path(build_options.__file__)
+        self.assertFalse(namespace["IS_NPU_AVAILABLE"])
+
+    def test_registered_npu_disables_internal_format(self) -> None:
+        """Initialize NPU config when the optional backend is registered."""
+        npu = Mock(is_available=Mock(return_value=True))
+        with patch.dict(sys.modules, {"torch_npu": Mock()}), patch.object(torch, "npu", npu, create=True):
+            namespace = runpy.run_path(build_options.__file__)
+        self.assertTrue(namespace["IS_NPU_AVAILABLE"])
+        self.assertFalse(npu.config.allow_internal_format)
+
+
+class TestBuildOptionsValidation(unittest.TestCase):
+    """Reject malformed runtime options before building a model."""
+
+    def test_validation_messages(self) -> None:
+        """Identify invalid option fields and preserve valid mixed precision overrides."""
+        cases = (
+            (CompileConfig, {"dynamic_arg_dims": []}, ValueError, "dynamic_arg_dims"),
+            (CompileConfig, {"backend": ""}, ValueError, "backend"),
+            (CompileConfig, {"options": []}, TypeError, "options"),
+            (CompileConfig, {"max_in_flight_gb": -1}, ValueError, "max_in_flight_gb"),
+            (CompileConfig, {"dvm": True}, ValueError, "joint-graph"),
+            (FSDP2Config, {"wrapper_class": ["not valid"]}, ValueError, "wrapper_class"),
+            (FSDP2Config, {"reshard_after_forward": 1}, TypeError, "reshard_after_forward"),
+            (FSDP2MixedPrecisionConfig, {"custom_params": []}, ValueError, "custom_params"),
+            (FSDP2MixedPrecisionConfig, {"custom_params": {"": {}}}, ValueError, "keys"),
+            (FSDP2MixedPrecisionConfig, {"custom_params": {"weight": []}}, ValueError, "values"),
+            (FSDP2MixedPrecisionConfig, {"custom_params": {"weight": {"output_dtype": None}}}, ValueError, "supports"),
+            (FSDP2MixedPrecisionConfig, {"custom_params": {"weight": {"param_dtype": "float64"}}}, ValueError, "dtype"),
+            (ModelBuildOptions, {"device": 0}, TypeError, "device"),
+            (ModelBuildOptions, {"low_precision": []}, TypeError, "low_precision"),
+        )
+        for config, options, error, message in cases:
+            with self.subTest(options=options), self.assertRaisesRegex(error, message):
+                config(**options)
+        joint = CompileConfig(enabled=True, use_joint_graph=True, dvm=True)
+        self.assertTrue(joint.dvm)
+        with self.assertRaisesRegex(TypeError, "requires a mapping"):
+            ModelBuildOptions.from_dict([])
+        precision = FSDP2MixedPrecisionConfig(custom_params={"weight": {"param_dtype": "float32"}})
+        self.assertEqual(precision.custom_params["weight"]["param_dtype"], "float32")
 
 
 def _field_snapshot(cls):
@@ -62,6 +142,7 @@ class TestBuildOptionsFields(unittest.TestCase):
                 ("max_in_flight_gb", "0.25"),
                 ("offload_budget_gb", "64.0"),
                 ("offload_prefetch_n_layers", "1"),
+                ("dvm", "False"),
             ],
         )
 
@@ -103,6 +184,8 @@ class TestBuildOptionsFields(unittest.TestCase):
             CompileConfig(enabled=1)
         with self.assertRaisesRegex(TypeError, "compile.use_joint_graph must be a bool"):
             CompileConfig(use_joint_graph=1)
+        with self.assertRaisesRegex(TypeError, "compile.dvm must be a bool"):
+            CompileConfig(dvm=1)
         with self.assertRaisesRegex(ValueError, "compile.mode"):
             CompileConfig(mode="  ")
         with self.assertRaisesRegex(ValueError, "compile.options"):
@@ -138,16 +221,13 @@ class TestBuildOptionsFields(unittest.TestCase):
             [name for name, _ in _field_snapshot(ModelBuildOptions)],
             [
                 "device", "model_init_dtype", "activation_checkpoint",
-                "activation_swap", "swap_inputs", "compile",
-                "validate_placement", "low_precision",
+                "compile", "validate_placement", "low_precision",
             ],
         )
         options = ModelBuildOptions()
         self.assertIsNone(options.device)
         self.assertIsNone(options.model_init_dtype)
         self.assertIsNone(options.activation_checkpoint)
-        self.assertEqual(options.activation_swap, "none")
-        self.assertFalse(options.swap_inputs)
         self.assertIsInstance(options.compile, CompileConfig)
         self.assertFalse(options.validate_placement)
         self.assertIsNone(options.low_precision)
@@ -163,29 +243,25 @@ class TestModelBuildOptionsNormalization(unittest.TestCase):
 
     def test_normalize_passthrough_identity(self):
         """An existing ModelBuildOptions is returned unchanged (identity)."""
-        options = ModelBuildOptions(activation_swap="attention")
+        options = ModelBuildOptions()
         self.assertIs(normalize_build_options(options), options)
 
     def test_from_dict_normalizes_nested(self):
         """Nested compile/low_precision dicts and device strings are normalized."""
+        activation_checkpoint = ActivationCheckpointConfig(mode="off")
         options = normalize_build_options({
             "device": "cpu",
             "model_init_dtype": "bfloat16",
-            "activation_checkpoint": "full",
-            "activation_swap": "attention",
+            "activation_checkpoint": activation_checkpoint,
             "compile": {"enabled": True, "mode": "default"},
             "low_precision": {"enabled": True, "format": "hif8",
                               "scaling": "current"},
         })
         self.assertEqual(options.device, torch.device("cpu"))
         self.assertEqual(options.model_init_dtype, "bfloat16")
-        self.assertEqual(options.activation_checkpoint, "full")
-        self.assertEqual(options.activation_swap, "attention")
+        self.assertIs(options.activation_checkpoint, activation_checkpoint)
         self.assertIsInstance(options.compile, CompileConfig)
         self.assertTrue(options.compile.enabled)
-        from hyper_parallel.components.quantization.config import (
-            LowPrecisionConfig,
-        )
         self.assertIsInstance(options.low_precision, LowPrecisionConfig)
         self.assertTrue(options.low_precision.enabled)
 
@@ -195,10 +271,6 @@ class TestModelBuildOptionsNormalization(unittest.TestCase):
             ModelBuildOptions(model_init_dtype="float64")
         with self.assertRaisesRegex(ValueError, "activation_checkpoint"):
             ModelBuildOptions(activation_checkpoint="aggressive")
-        with self.assertRaisesRegex(ValueError, "activation_swap"):
-            ModelBuildOptions(activation_swap="all")
-        with self.assertRaisesRegex(TypeError, "swap_inputs must be a bool"):
-            ModelBuildOptions(swap_inputs=1)
         with self.assertRaisesRegex(TypeError, "validate_placement must be a bool"):
             ModelBuildOptions(validate_placement="yes")
         with self.assertRaisesRegex(TypeError, "compile"):
@@ -210,6 +282,8 @@ class TestModelBuildOptionsNormalization(unittest.TestCase):
         """Unknown keys fail fast instead of being silently swallowed."""
         with self.assertRaises(TypeError):
             ModelBuildOptions.from_dict({"not_a_field": 1})
+        with self.assertRaisesRegex(TypeError, "activation_swap"):
+            ModelBuildOptions.from_dict({"activation_swap": "attention"})
 
 
 class TestTrainerReexportIdentity(unittest.TestCase):
@@ -217,15 +291,11 @@ class TestTrainerReexportIdentity(unittest.TestCase):
 
     def test_trainer_config_reexport_identity(self):
         """trainer.config CompileConfig/FSDP2Config ARE the build_options classes."""
-        from hyper_parallel.trainer import config as trainer_config
-
         self.assertIs(trainer_config.CompileConfig, CompileConfig)
         self.assertIs(trainer_config.FSDP2Config, FSDP2Config)
 
     def test_package_root_reexport_identity(self):
         """The auto_models package root re-exports the same class objects."""
-        import hyper_parallel.models as auto_models
-
         self.assertIs(auto_models.ModelBuildOptions, ModelBuildOptions)
         self.assertIs(auto_models.CompileConfig, CompileConfig)
         self.assertIs(auto_models.FSDP2Config, FSDP2Config)
@@ -264,8 +334,6 @@ class TestBuildOptionsBoundary(unittest.TestCase):
 
     def test_api_skeleton_surface(self):
         """api.py exposes the stable skeleton and delegates from_pretrained lazily."""
-        from hyper_parallel.models import api
-
         self.assertEqual(
             api.__all__,
             [
@@ -274,8 +342,8 @@ class TestBuildOptionsBoundary(unittest.TestCase):
             ],
         )
         self.assertIs(api.ModelBuildOptions, ModelBuildOptions)
-        options = api.normalize_options({"activation_swap": "attention"})
-        self.assertEqual(options.activation_swap, "attention")
+        with self.assertRaisesRegex(TypeError, "activation_swap"):
+            api.normalize_options({"activation_swap": "attention"})
 
 
 if __name__ == "__main__":

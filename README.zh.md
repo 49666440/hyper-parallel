@@ -47,6 +47,7 @@ HyperParallel 面向昇腾超节点提供分布式并行加速能力。针对资
 
 ## 📣 最新消息
 
+- [Nov. 26, 2026]: [HyperParallel 加速 VeOmni 昇腾训练](https://github.com/ByteDance-Seed/VeOmni)
 - [Oct. 15, 2026]: [DeepSeek-V4.1-Flash 模型支持](docs/deepseek_v41_article/README.zh.md)
 - [Oct, 9, 2026]: [moonshotai/Kimi-K2.6 模型支持](hyper_parallel/models/kimi_k26/README.zh.md)
 - [Aug. 25, 2026]: [Qwen/Qwen3-30B-A3B 模型支持](examples/training_demo/README.md#full-pretrained-model)
@@ -103,6 +104,10 @@ torchrun --standalone --nproc_per_node=8 \
 ```
 
 字段定义与解析规则见 [训练配置与组件](hyper_parallel/models/README.zh.md)。
+
+KDA/GDN 的 Ascend C 后端使用官方 fla-npu `26.10.0+feature` release。
+安装与运行时要求见 [后端说明](hyper_parallel/components/functional/README.md#linear-attention-backends)，
+并行组合与重计算配置见 [线性注意力 CP 指南](docs/guide/linear_attention_tnd_cp.md)。
 
 ### 使用 HyperParallel Core API
 

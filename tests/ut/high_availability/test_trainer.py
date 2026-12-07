@@ -29,7 +29,7 @@ from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.callbacks.checkpoint_callback import CheckpointerCallback
-from hyper_parallel.trainer.runtime.process_recovery import (
+from hyper_parallel.trainer.runtime.worker_recovery import (
     _train_recoverable,
     _build_train_state,
     recovery_constructor,
@@ -128,8 +128,8 @@ class _MemorySession:
         except RuntimeError as error:
             if str(error) != "injected forward failure":
                 raise
-            self.codec.restore_rank_state(self.snapshot[0]["buffers"], self.snapshot[0]["extra"])
-            self.train_state.restore(self.snapshot[1])
+            self.codec.restore_model_state(self.snapshot[0]["buffers"], self.snapshot[0]["extra"])
+            self.train_state.restore(self.snapshot[1]["rank_state"], self.snapshot[1]["replica_state"])
             result = body()
         self.events.append("sdk_exit")
         return result
@@ -149,11 +149,11 @@ class TestTrainerReentry(unittest.TestCase):
     def test_dynamic_source_generator_resumes_after_iterator_rebuild(self) -> None:
         """Feature: Dynamic batching retains its inner loader's committed RNG.
 
-        Description: Reconstruct a real TokenBatchLoader after restoring its Trainer state.
+        Description: Reconstruct a real TokenBatchLoader after committing its first batch.
         Expectation: Epoch finalization removes the extra inner iterator seed draw.
         """
         loader = TokenBatchLoader(
-            [{"input_ids": torch.tensor([1, 2])}],
+            [{"input_ids": torch.tensor([1, 2])}, {"input_ids": torch.tensor([3, 4])}],
             collate_fn=list,
             batch_size=1,
             dp_world_size=1,
@@ -163,19 +163,20 @@ class TestTrainerReentry(unittest.TestCase):
         base = SimpleNamespace(train_dataloader=loader, lr_scheduler=None, state=TrainerState())
         state = _build_train_state(base, None)
         base.recovery = SimpleNamespace(train_state=state)
-        iter(loader)
+        next(iter(loader))
         saved = state.capture()
         expected = loader.source_dataloader.generator.get_state()
         self.assertNotIn("_hp_generator_state", loader.source_dataloader.state_dict())
-        state.restore(saved)
+        state.restore(saved["rank_state"], saved["replica_state"])
 
         @recovery_epoch_initialized
         def _initialize(active):
             """Construct the actual inner source iterator through the native wrapper."""
             return iter(active.train_dataloader)
 
-        _initialize(base)
+        restored = _initialize(base)
         torch.testing.assert_close(loader.source_dataloader.generator.get_state(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(next(restored)[0]["input_ids"], torch.tensor([3, 4]))
 
     def test_enabled_profiling_providers_use_existing_snapshot_transport(self) -> None:
         """Feature: Profiling progress is protected only for enabled features.
@@ -207,14 +208,27 @@ class TestTrainerReentry(unittest.TestCase):
                     snapshot = state.capture()
                     keys = set(snapshot["replica_state"])
                     self.assertEqual(keys, {"progress", "profiler", "memory_profiler"} if enabled else {"progress"})
-                    state.restore(snapshot)
+                    state.restore(snapshot["rank_state"], snapshot["replica_state"])
                     return body()
 
                 session.run = _run
-                with patch("hyper_parallel.trainer.runtime.process_recovery.memory_profiler", memory):
+                with patch("hyper_parallel.trainer.runtime.worker_recovery.memory_profiler", memory):
                     self.assertEqual(_train_recoverable(base, base, session, lambda trainer: "done"), "done")
                 self.assertEqual(profiler.load_state_dict.call_count, int(enabled))
                 self.assertEqual(memory.load_state_dict.call_count, int(enabled))
+
+    def test_constructor_skips_disabled_worker_recovery(self) -> None:
+        """Disabled worker recovery initializes the Trainer without a session."""
+        trainer = SimpleNamespace()
+        config = SimpleNamespace(
+            high_availability=SimpleNamespace(worker_recovery=SimpleNamespace(enable=False))
+        )
+        initialize = MagicMock()
+        with patch("hyper_parallel.trainer.runtime.worker_recovery.RecoverySession") as factory:
+            recovery_constructor(initialize)(trainer, config)
+        initialize.assert_called_once_with(trainer, config)
+        factory.assert_not_called()
+        self.assertIsNone(trainer.recovery)
 
     def test_constructor_leaves_checkpoint_cleanup_to_train_binding(self) -> None:
         """Feature: Bind the recovery session during Trainer construction.
@@ -228,9 +242,11 @@ class TestTrainerReentry(unittest.TestCase):
                     trainer = SimpleNamespace()
                     checkpoint = MagicMock(spec=CheckpointerCallback)
                     checkpoint.checkpointer = MagicMock()
-                    config = SimpleNamespace(worker_recovery=SimpleNamespace(enable_worker_reboot=True))
-                    with patch("hyper_parallel.trainer.runtime.process_recovery.validate_recovery_config"), \
-                            patch("hyper_parallel.trainer.runtime.process_recovery.RecoverySession") as factory:
+                    config = SimpleNamespace(
+                        high_availability=SimpleNamespace(worker_recovery=SimpleNamespace(enable=True))
+                    )
+                    with patch("hyper_parallel.trainer.runtime.worker_recovery.validate_recovery_config"), \
+                            patch("hyper_parallel.trainer.runtime.worker_recovery.RecoverySession") as factory:
                         session = factory.return_value
 
                         def _initialize(
@@ -420,7 +436,7 @@ class TestTrainerReentry(unittest.TestCase):
             saved = training.capture()
             expected = torch.rand(3)
             torch.rand(11)
-            training.restore(saved)
+            training.restore(saved["rank_state"], saved["replica_state"])
             session.reboot = False
             actual = body()
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -477,7 +493,7 @@ class TestTrainerReentry(unittest.TestCase):
                 error = ValueError("preparation failed")
                 original = MagicMock()
                 run = recovery_train_loop(original)
-                with patch("hyper_parallel.trainer.runtime.process_recovery._train_recoverable", side_effect=error):
+                with patch("hyper_parallel.trainer.runtime.worker_recovery._train_recoverable", side_effect=error):
                     with self.assertRaises(RuntimeError if cleanup_failure else ValueError) as caught:
                         run(trainer)
                 if cleanup_failure:
@@ -498,7 +514,7 @@ class TestTrainerReentry(unittest.TestCase):
         base = SimpleNamespace(recovery=session, abort_profilers=MagicMock())
         trainer = SimpleNamespace(base=base)
         run = recovery_train_loop(MagicMock())
-        with patch("hyper_parallel.trainer.runtime.process_recovery._train_recoverable", return_value=None):
+        with patch("hyper_parallel.trainer.runtime.worker_recovery._train_recoverable", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
                 run(trainer)
         base.abort_profilers.assert_not_called()

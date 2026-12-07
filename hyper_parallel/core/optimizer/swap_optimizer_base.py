@@ -28,6 +28,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequ
 # Optimizer runtime is Torch-only; the legacy checker still flags core imports.
 import torch
 
+from hyper_parallel.tools.dryrun import simulation
+
 logger = logging.getLogger(__name__)
 
 # Logical optimizer-state keys every swap family in this codebase understands.
@@ -777,7 +779,12 @@ class PipelineSwapRuntime:
 
     @staticmethod
     def device_handle() -> Any:
-        """Return the Torch device module (``torch.npu``) that owns streams and events."""
+        """Return the device module (``npu`` module) that owns streams and events."""
+        if simulation.is_device_runtime_simulated():
+            # Logical simulation: streams and events complete in program
+            # order, keeping the swap pipeline's host-visible storage
+            # lifecycle without touching an accelerator runtime.
+            return simulation.simulated_device_handle()
         try:
             return getattr(torch, _DEVICE_TYPE)
         except AttributeError as error:
@@ -863,12 +870,17 @@ class PipelineSwapRuntime:
         return next(swappable)
 
     def begin_packed_step(self, batches: Sequence[Sequence[UpdateUnit]]) -> None:
-        """Build batch transfer plans and materialize two raw staging buffers."""
+        """Build batch transfer plans and materialize two raw staging buffers.
+
+        Args:
+            batches: Update units grouped into packed pipeline batches.
+        """
         first_slot = self._first_swappable_slot(batches)
         # FSDP may leave gradient reductions/reshards queued on auxiliary
         # streams.  A current-stream event cannot cover those streams, so the
         # device-wide synchronization is required before optimizer reads state.
-        getattr(torch, first_slot.device.type).synchronize(first_slot.device)
+        if not simulation.is_device_runtime_simulated():
+            getattr(torch, first_slot.device.type).synchronize(first_slot.device)
         self._packed_tail_event = None
         self._packed_batch_plans = [self._build_packed_batch_plan(batch) for batch in batches]
         dtype_layouts, total_bytes, device = self._packed_layout(self._packed_batch_plans)
@@ -1655,14 +1667,21 @@ class StateSwapAdapter:
             if not saved_state:
                 continue
             exported_state = {}
-            for key in self._state_keys_for_param(param):
+            swappable_keys = self._state_keys_for_param(param)
+            for key in swappable_keys:
                 slot = self._slots.get((id(param), key))
                 if key in saved_state and self.has_host_mirror(slot):
                     local_copy = slot.cpu_tensor.detach().clone()
                     exported_state[key] = _restore_dtensor_metadata(param, local_copy)
             for key, value in saved_state.items():
                 if key not in exported_state:
-                    exported_state[key] = self._copy_checkpoint_value(value)
+                    copied_value = self._copy_checkpoint_value(value)
+                    # Non-owner HSDP checkpoint receivers are plain local CPU tensors.
+                    # Restore the parameter layout before DCP consumes their metadata.
+                    if (key in swappable_keys and isinstance(copied_value, torch.Tensor)
+                            and not self.runtime.is_distributed_tensor(copied_value)):
+                        copied_value = _restore_dtensor_metadata(param, copied_value)
+                    exported_state[key] = copied_value
             exported["state"][param_id] = exported_state
         return exported
 

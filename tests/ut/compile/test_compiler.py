@@ -43,10 +43,15 @@ from torch import nn
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
+    SharedCompressedAttentionState,
+)
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import GraphPackedSequence
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.mesh import MeshContext
-from hyper_parallel.models.build_options import FSDP2Config
+from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
+from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 
 os.environ["HYPER_PARALLEL_PLATFORM"] = "torch"
 
@@ -142,6 +147,230 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         for parameter, expected in zip(model.parameters(), expected_grads):
             torch.testing.assert_close(parameter.grad, expected, rtol=0, atol=0)
 
+    def test_second_compile_is_rejected(self) -> None:
+        """Compilation mutates the live model, so a second call must fail fast."""
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+
+        compiler.compile(x=x, y=y)
+        with self.assertRaisesRegex(RuntimeError, "may only be called once"):
+            compiler.compile(x=x, y=y)
+
+    def test_preflight_failure_allows_retry(self) -> None:
+        """Pre-trace failures leave the compiler reusable.
+
+        Feature: One-shot graph compilation.
+        Description: Fail a pre-flight check before any pass mutates the model,
+            then retry compile after clearing the failure.
+        Expectation: The retry compiles instead of tripping the one-shot guard.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+        model._hp_external_state = SimpleNamespace(parameters={"weight": object()})
+
+        with self.assertRaisesRegex(ValueError, "externally managed parameters"):
+            compiler.compile(x=x, y=y)
+        self.assertFalse(compiler._compile_started)
+
+        model._hp_external_state = SimpleNamespace(parameters={})
+        compiler.compile(x=x, y=y)
+        self.assertTrue(compiler.is_compiled)
+
+    def test_self_built_mesh_uses_explicit_device(self) -> None:
+        """Explicit device overrides accelerator autodetection for the mesh.
+
+        Feature: Device selection for self-built meshes.
+        Description: Build a compiler on an explicit CPU device on any host.
+        Expectation: The self-built mesh backend is CPU, not the detected device.
+        """
+        compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+
+        self.assertEqual(compiler._mesh_device_type(), "cpu")
+
+    def test_cast_forward_inputs_preserves_packed_geometry(self) -> None:
+        """Preserve packed geometry and share compressed KV across cast boundaries."""
+        device = torch.device("cpu")
+        packed = GraphPackedSequence(torch.tensor([0, 4, 8], dtype=torch.int32), 0, 8, 8).prepare(device, (2,))
+        packed.prepare_packing_geometry(device)
+        observed_packing = []
+
+        class CacheLinear(nn.Linear):
+            """Publish the layer's BF16 output through the shared attention state."""
+
+            def forward(self, x, *, shared_state):
+                result = super().forward(x)
+                shared_state.publish_compressed_kv(0, result)
+                return result
+
+        class PackedModel(nn.Module):
+            """Consume both the floating activation and cached packing tensors."""
+
+            def __init__(self):
+                super().__init__()
+                self.linear = CacheLinear(4, 4)
+
+            def forward(self, x, *, packing):
+                observed_packing.append(packing)
+                minima = packing.minimum_key_indices(device, 2)
+                masks = packing.segment_start_mask(device)
+                shared_state = SharedCompressedAttentionState()
+                self.linear(x, shared_state=shared_state)
+                cached = shared_state.require_compressed_kv(0, 1)
+                return cached.float().sum() + minima.float().sum() + masks.float().sum()
+
+        model = PackedModel()
+        config = FSDP2Config(
+            wrapper_class=["CacheLinear"],
+            mix_precision=FSDP2MixedPrecisionConfig(param_dtype="bfloat16", cast_forward_inputs=True),
+        )
+        compiler = GraphCompiler(
+            model, lambda mdl, **kwargs: mdl(**kwargs), device=device,
+            trainer_config=SimpleNamespace(fsdp_config=config),
+        )
+        reference = PackedModel()
+        reference.load_state_dict(model.state_dict())
+        reference.bfloat16()
+        x = torch.randn(8, 4)
+        expected = reference(x.bfloat16(), packing=packed)
+        expected_grads = torch.autograd.grad(expected, tuple(reference.parameters()))
+        observed_packing.clear()
+        with model.register_forward_pre_hook(
+            lambda _module, _args, kwargs: observed_packing.append(kwargs["packing"]), with_kwargs=True,
+        ):
+            loss, _ = compiler.forward_backward(x=x, packing=packed)
+
+        self.assertEqual(len(observed_packing), 2)
+        self.assertIs(observed_packing[0], observed_packing[1])
+        torch.testing.assert_close(loss, expected, rtol=0, atol=0)
+        for actual, grad in zip(model.parameters(), expected_grads):
+            torch.testing.assert_close(actual.grad, grad.float(), rtol=0, atol=0)
+
+    def test_self_built_hsdp_rejects_gradient_dtype_conversion(self) -> None:
+        """Use the resolved replica degree for a mesh built without MeshContext."""
+        config = FSDP2Config(
+            wrapper_class=["Linear"], mix_precision=FSDP2MixedPrecisionConfig(reduce_dtype="float32"),
+        )
+        compiler = GraphCompiler(
+            nn.Sequential(_make_model()).bfloat16(), _mse_train_fn,
+            PassConfig(fsdp_enabled=True, dp_mode="hsdp", fsdp_degree=2),
+            device=torch.device("cpu"), trainer_config=SimpleNamespace(fsdp_config=config),
+        )
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("fsdp_replicate", "fsdp_shard"),
+                                rank_list=(0, 1, 2, 3), init_backend=False)
+        x, y = _fixed_batch()
+        with (
+            patch("hyper_parallel.compile.compiler.dist") as dist,
+            patch("hyper_parallel.compile.compiler.init_device_mesh", return_value=mesh),
+            patch.object(compiler, "_register_mesh_group"),
+        ):
+            dist.is_initialized.return_value = True
+            dist.get_world_size.return_value = 4
+            with self.assertRaisesRegex(ValueError, "requires one DP/EDP replica"):
+                compiler.compile(x=x.bfloat16(), y=y.bfloat16())
+        self.assertEqual(compiler.pass_config.dp_replicate_degree, 2)
+
+    def test_compile_attaches_checkpoint_shard_metadata(self) -> None:
+        """Compiled parameters expose the layout HF export and DCP consume."""
+        model = _make_model()
+        mesh = init_device_mesh(
+            "cpu",
+            (1,),
+            mesh_dim_names=("fsdp_shard",),
+            rank_list=(0,),
+            init_backend=False,
+        )
+        compiler = GraphCompiler(
+            model,
+            _mse_train_fn,
+            PassConfig(fsdp_enabled=False),
+            mesh_context=MeshContext(fsdp_non_moe_mesh=mesh),
+        )
+
+        compiler.compile(x=torch.randn(2, 4), y=torch.randn(2, 4))
+        compiler.attach_shard_metadata()
+
+        self.assertFalse(hasattr(model.weight, "_sharding_spec"))
+        chunk_info = model.weight.chunk_info
+        self.assertEqual(chunk_info.global_shape, (4, 4))
+        self.assertEqual(chunk_info.chunk.offsets, (0, 0))
+        self.assertEqual(chunk_info.chunk.sizes, (4, 4))
+        gathered = CheckpointManager(model, compiler)._gather_full_state_dict(
+            keep_state_dict=True
+        )
+        self.assertEqual(tuple(gathered["weight"].shape), (4, 4))
+
+    def test_frozen_parameters_get_checkpoint_layouts(self) -> None:
+        """Frozen params still need export/DCP metadata even without gradients."""
+
+        class _MixedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.trained = nn.Linear(4, 4, bias=False)
+                self.frozen = nn.Linear(4, 4, bias=False)
+                self.frozen.requires_grad_(False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                """Add a trainable and a frozen projection to exercise mixed grads."""
+                return self.trained(x) + self.frozen(x)
+
+        model = _MixedModel()
+        mesh = init_device_mesh(
+            "cpu",
+            (1,),
+            mesh_dim_names=("fsdp_shard",),
+            rank_list=(0,),
+            init_backend=False,
+        )
+        compiler = GraphCompiler(
+            model,
+            _mse_train_fn,
+            PassConfig(fsdp_enabled=False),
+            mesh_context=MeshContext(fsdp_non_moe_mesh=mesh),
+        )
+
+        compiler.compile(x=torch.randn(2, 4), y=torch.randn(2, 4))
+        compiler.attach_shard_metadata()
+
+        layouts = compiler.parameter_layouts
+        self.assertIn(model.trained.weight, layouts)
+        self.assertIn(model.frozen.weight, layouts)
+        self.assertEqual(
+            model.frozen.weight.chunk_info.global_shape,
+            tuple(model.frozen.weight.shape),
+        )
+
+    def test_source_layouts_describe_precompile_tp_storage(self) -> None:
+        """Before compile, source-local TP params still expose global metadata."""
+        model = nn.Module()
+        model.weight = nn.Parameter(torch.randn(4, 2))
+        mesh = init_device_mesh(
+            "cpu",
+            (2,),
+            mesh_dim_names=("tp",),
+            rank_list=(0, 1),
+            init_backend=False,
+        )
+        compiler = GraphCompiler(
+            model,
+            _mse_train_fn,
+            PassConfig(fsdp_enabled=False),
+            mesh_context=MeshContext(fsdp_non_moe_mesh=mesh),
+            source_shard_info={"weight": ((Shard(1),), mesh)},
+        )
+
+        self.assertFalse(compiler.is_compiled)
+        compiler.attach_source_shard_metadata()
+
+        chunk_info = model.weight.chunk_info
+        self.assertEqual(chunk_info.global_shape, (4, 4))
+        self.assertEqual(chunk_info.chunk.offsets, (0, 0))
+        self.assertEqual(chunk_info.chunk.sizes, (4, 2))
+        layouts = compiler.source_parameter_layouts or {}
+        self.assertIn(model.weight, layouts)
+        self.assertIs(model.weight._sharding_spec, layouts[model.weight])
+
     def test_parameter_layouts_are_lazy_and_refresh_replaced_parameters(self):
         """Only final physical storage is described; no gradient references are cached."""
         model = _make_model()
@@ -232,6 +461,84 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
             torch.allclose(comp.model.weight.grad, 2 * first),
             "an identical second step must double the accumulated gradient",
         )
+
+    def test_single_rank_respects_fsdp_intent_for_reduce_dtype(self):
+        """Single-rank precision works with source metadata and no FSDP mesh."""
+        x, y = _fixed_batch()
+        source_mesh = init_device_mesh(
+            "cpu", (1,), mesh_dim_names=("tp",), rank_list=(0,), init_backend=False,
+        )
+        for automatic, reduce_dtype in ((True, "bfloat16"), (True, None), (False, "bfloat16")):
+            with self.subTest(automatic=automatic, reduce_dtype=reduce_dtype):
+                config = FSDP2Config(
+                    wrapper_class=["Linear"],
+                    mix_precision=FSDP2MixedPrecisionConfig(reduce_dtype=reduce_dtype),
+                )
+                model = nn.Sequential(_make_model())
+                expected = torch.autograd.grad(_mse_train_fn(model, x=x, y=y), tuple(model.parameters()))
+                compiler = GraphCompiler(
+                    model, _mse_train_fn, None if automatic else PassConfig(fsdp_enabled=False),
+                    device=torch.device("cpu"), trainer_config=SimpleNamespace(fsdp_config=config),
+                    source_shard_info={"0.weight": ((Replicate(),), source_mesh)},
+                )
+                compiler.forward_backward(x=x, y=y)
+                self.assertFalse(compiler.pass_config.fsdp_enabled)
+                for parameter, gradient in zip(model.parameters(), expected):
+                    reference = gradient.bfloat16().float() if automatic and reduce_dtype else gradient
+                    torch.testing.assert_close(parameter.grad, reference, rtol=0, atol=0)
+
+    def test_late_dist_initialization_keeps_unsharded_policy(self):
+        """Resolve the single-rank precision exception when the graph is compiled."""
+        x, y = _fixed_batch()
+        model = nn.Sequential(_make_model())
+        config = FSDP2Config(
+            wrapper_class=["Linear"],
+            mix_precision=FSDP2MixedPrecisionConfig(reduce_dtype="bfloat16"),
+        )
+        expected = torch.autograd.grad(_mse_train_fn(model, x=x, y=y), tuple(model.parameters()))
+        with (
+            patch("hyper_parallel.compile.compiler.dist") as dist,
+            patch.object(GraphCompiler, "_init_device_mesh") as init_mesh,
+        ):
+            dist.is_initialized.return_value = False
+            compiler = GraphCompiler(
+                model, _mse_train_fn, device=torch.device("cpu"), trainer_config=SimpleNamespace(fsdp_config=config),
+            )
+            dist.is_initialized.return_value = True
+            dist.get_world_size.return_value = 4
+            compiler.forward_backward(x=x, y=y)
+
+        init_mesh.assert_not_called()
+        self.assertFalse(compiler.pass_config.fsdp_enabled)
+        for parameter, gradient in zip(model.parameters(), expected):
+            torch.testing.assert_close(parameter.grad, gradient, rtol=0, atol=0)
+
+    def test_tp_precision_uses_live_storage_dtype(self):
+        """TP supports FP32 computation with either FP32 or BF16 parameter storage."""
+        dense = init_device_mesh("cpu", (1, 2), mesh_dim_names=("fsdp_shard", "tp"),
+                                 rank_list=(0, 1), init_backend=False)
+        context = MeshContext(fsdp_non_moe_mesh=dense, tp_size=2)
+        x, y = _fixed_batch()
+        for compute, storage in (("float32", torch.float32), (None, torch.float32), ("float32", torch.bfloat16)):
+            with self.subTest(compute=compute, storage=storage), patch.object(GraphCompiler, "_register_mesh_group"):
+                model = nn.Sequential(_make_model()).to(dtype=storage)
+                config = FSDP2Config(
+                    wrapper_class=["Linear"],
+                    mix_precision=FSDP2MixedPrecisionConfig(param_dtype=compute, reduce_dtype="float32"),
+                )
+                compiler = GraphCompiler(
+                    model, _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"),
+                    mesh_context=context, trainer_config=SimpleNamespace(fsdp_config=config),
+                    source_shard_info={name: ((Replicate(),), dense["tp"]) for name, _ in model.named_parameters()},
+                )
+                reference = nn.Sequential(_make_model())
+                reference.load_state_dict(model.state_dict())
+                loss = _mse_train_fn(reference, x=x, y=y)
+                expected = torch.autograd.grad(loss, tuple(reference.parameters()))
+                actual, _ = compiler.forward_backward(x=x, y=y)
+                torch.testing.assert_close(actual, loss.detach(), rtol=0, atol=0)
+                for parameter, gradient in zip(model.parameters(), expected):
+                    torch.testing.assert_close(parameter.grad, gradient.to(storage), rtol=0, atol=0)
 
     def test_gradients_match_parameter_layout(self):
         """Preserve eager's optimizer-facing layout for dense and transposed weights."""

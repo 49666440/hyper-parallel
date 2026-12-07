@@ -172,9 +172,13 @@ def test_cli_logs_failure_as_warning(monkeypatch):
     assert captured["exc_info"] is False
 
 
+@pytest.mark.parametrize(
+    "activation_checkpoint",
+    [None, SimpleNamespace(mode="off"), SimpleNamespace(mode="hybrid", full=object(), selective=object())],
+)
 @arg_mark(plat_marks=["cpu_linux", "cpu_windows"], level_mark="level0", card_mark="onecard",
           essential_mark="essential")
-def test_native_build_orchestration_builds_only_model(monkeypatch):
+def test_native_build_orchestration_builds_only_model(monkeypatch, activation_checkpoint):
     """Feature: Build-only codegen orchestration.
     Description: Run generation with mocked model construction and planner setup.
     Expectation: Only the model path is built and its artifact is returned.
@@ -190,22 +194,17 @@ def test_native_build_orchestration_builds_only_model(monkeypatch):
             return object()
 
     @contextmanager
-    def _model_overlay(_session, received_artifact_dir):
+    def _model_overlay(_session, received_artifact_dir, *, defer_publish):
         """Provide the artifact normally populated by the overlay."""
         assert received_artifact_dir == "bundle"
+        assert defer_publish is True
         yield SimpleNamespace(artifact_layout=layout)
 
     config = SimpleNamespace(
         training=SimpleNamespace(backend="gloo", seed=7, enable_full_determinism=False),
         model=ModelTarget(),
         peft=None,
-        activation_checkpoint=SimpleNamespace(
-            mode="none",
-            selection=None,
-            swap_inputs=False,
-            allow_cache_entry_mutation=False,
-        ),
-        activation_swap="none",
+        activation_checkpoint=activation_checkpoint,
         compile=None,
         model_init_dtype=None,
     )
@@ -221,6 +220,12 @@ def test_native_build_orchestration_builds_only_model(monkeypatch):
 
     assert result is layout
     assert [event[0] for event in events] == ["normalize", "model"]
+    model_kwargs = events[-1][1]
+    assert model_kwargs["activation_checkpoint"] is activation_checkpoint
+    assert "activation_checkpoint_selection" not in model_kwargs
+    assert "swap_inputs" not in model_kwargs
+    assert "allow_cache_entry_mutation" not in model_kwargs
+    assert "activation_swap" not in model_kwargs
 
 
 @arg_mark(plat_marks=["cpu_linux", "cpu_windows"], level_mark="level0", card_mark="onecard",
@@ -234,8 +239,7 @@ def test_native_build_requires_published_artifact(monkeypatch):
         training=SimpleNamespace(backend="gloo", seed=7, enable_full_determinism=False),
         model=SimpleNamespace(build=lambda **_kwargs: object()),
         peft=None,
-        activation_checkpoint=SimpleNamespace(mode="none", selection=None),
-        activation_swap="none",
+        activation_checkpoint=None,
         compile=None,
         model_init_dtype=None,
     )
@@ -257,14 +261,14 @@ def test_native_build_reports_isolated_publication_failure(monkeypatch):
         training=SimpleNamespace(backend="gloo", seed=7, enable_full_determinism=False),
         model=SimpleNamespace(build=lambda **_kwargs: object()),
         peft=None,
-        activation_checkpoint=SimpleNamespace(mode="none", selection=None),
-        activation_swap="none",
+        activation_checkpoint=None,
         compile=None,
         model_init_dtype=None,
     )
 
     @contextmanager
-    def _failed_overlay(_session, _artifact_dir):
+    def _failed_overlay(_session, _artifact_dir, *, defer_publish):
+        assert defer_publish is True
         yield SimpleNamespace(
             artifact_layout=None,
             snapshot=SimpleNamespace(

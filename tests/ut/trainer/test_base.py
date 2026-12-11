@@ -30,12 +30,38 @@ from tests.common.mark_utils import arg_mark
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.trainer.runtime.step_metrics import StepMetricAccumulator
+from hyper_parallel.components.modules.linear import Linear
+from hyper_parallel.trainer.config.replacement import ReplacementTarget
+from tests.common.mark_utils import arg_mark
 
 base_module = importlib.import_module("hyper_parallel.trainer.base")
 
 
 class TestBaseTrainerCallbacks(unittest.TestCase):
     """Checkpoint callback identity is shared by dispatch and recovery integration."""
+
+    def test_fp32_graph_resume_defers_optimizer_binding(self) -> None:
+        """Feature: FP32 master weights can resume after graph compilation.
+
+        Description: Build an optimizer with FP32 masters and full checkpoint restore enabled.
+        Expectation: Defer allocation to the graph binding hook instead of rejecting restore.
+        """
+        trainer = MagicMock()
+        trainer.config.compile.selects_graph_compiler.return_value = True
+        trainer.config.training.low_precision.enabled = False
+        trainer.config.plan_overrides = ()
+        trainer.config.optimizer.fp32_main_params = True
+        trainer.config.optimizer.swap.enabled = False
+        trainer.config.checkpoint.restore_from = "checkpoint"
+        trainer.config.checkpoint.restore_optimizer = True
+        raw = trainer.config.optimizer.target.build.return_value.get_optimizer.return_value
+        with patch.object(base_module, "get_model_external_state", return_value=None), \
+                patch.object(base_module, "Float16OptimizerWithFloat16Params") as wrap:
+            base_module.BaseTrainer._build_optimizer(trainer)
+        raw.defer_parameter_binding.assert_called_once_with()
+        wrap.assert_called_once_with(raw, trainer.model)
+        self.assertTrue(trainer._optimizer_needs_layouts)
+        self.assertIs(trainer.optimizer, wrap.return_value)
 
     def test_checkpoint_member_tracks_save_restore_and_disabled_modes(self) -> None:
         """Feature: Direct checkpoint callback access.
@@ -56,7 +82,7 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
                 )
                 with ExitStack() as stack:
                     for name in (
-                        "MoEMonitorCallback", "EnvironMeterCallback", "TqdmCallback", "LoggingCallback",
+                        "MoEMonitorCallback", "EnvironMeterCallback", "LoggingCallback",
                         "EvaluateCallback", "GarbageCollectionCallback", "ProfilerCallback",
                     ):
                         stack.enter_context(patch.object(base_module, name))
@@ -69,6 +95,35 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
                 else:
                     checkpoint.assert_not_called()
                     self.assertFalse(hasattr(trainer, "checkpoint_callback"))
+
+
+class TestQuantizedOptimizerConfig(unittest.TestCase):
+    """Resolve persistent weights from configuration without building a model."""
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_quantization_selection(self) -> None:
+        """Feature: Configuration-owned quantization selection.
+
+        Description: Cover global, explicit replacement and conditional declarations.
+        Expectation: Only active quantization declarations enable persistent weights.
+        """
+        target_path = "hyper_parallel.components.modules.Linear"
+        ordinary = ReplacementTarget(Linear, target_path=target_path)
+        named = ReplacementTarget(Linear, target_path=target_path, low_precision_dtype_scheme="dense")
+        inline = ReplacementTarget(Linear, target_path=target_path, weight_format="hif8", act_format="hif8")
+        for enabled, target, condition, expected in (
+            (False, ordinary, None, False), (True, ordinary, None, True),
+            (False, named, None, True), (False, inline, None, True),
+            (False, named, "low_precision", False),
+        ):
+            with self.subTest(enabled=enabled, target=target, condition=condition):
+                config = SimpleNamespace(
+                    training=SimpleNamespace(low_precision=SimpleNamespace(enabled=enabled)),
+                    plan_overrides=[SimpleNamespace(
+                        when=condition, replace=SimpleNamespace(kind="module", implementation=target),
+                    )],
+                )
+                self.assertEqual(base_module._uses_quantized_weights(config), expected)
 
 
 class TestBaseTrainerCleanup(unittest.TestCase):
@@ -233,6 +288,7 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         """Build the minimal trainer surface for the external optimizer path."""
         trainer = MagicMock()
         trainer.config = SimpleNamespace(
+            training=SimpleNamespace(low_precision=SimpleNamespace(enabled=False)),
             optimizer=SimpleNamespace(
                 fp32_main_params=fp32_main_params,
                 swap=SimpleNamespace(enabled=swap_enabled),

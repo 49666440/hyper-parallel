@@ -28,11 +28,14 @@ import importlib
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from hyper_parallel.components.functional.gated_residual import gated_residual
     from hyper_parallel.components.functional.swiglu import swiglu
 
 _EXPORT_TO_MODULE = {
-    "aggregate_hidden": "aggregate_hidden",
     "apply_rotary_pos_emb": "rotary_embedding",
+    "apply_rotary_pos_emb_bsnd": "rotary_embedding",
+    "local_swiglu": "swiglu",
+    "swiglu_activation": "swiglu",
     "apply_rotary_pos_emb_interleave": "rotary_embedding",
     "apply_rotary_pos_emb_single": "rotary_embedding",
     "apply_rotary_pos_emb_single_freqs": "rotary_embedding",
@@ -45,6 +48,7 @@ _EXPORT_TO_MODULE = {
     "dsa_sparse_attention": "dsa_sparse_attention",
     "dsa_sparse_attention_rescale": "dsa_sparse_attention_rescale",
     "grouped_matmul": "grouped_matmul",
+    "gated_residual": "gated_residual",
     "chunk_gated_delta_rule": "gated_delta_net",
     "fused_chunk_kda": "kimi_delta_attention",
     "make_gram_newton_schulz": "gram_newton_schulz",
@@ -81,8 +85,10 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
-    "aggregate_hidden",
     "apply_rotary_pos_emb",
+    "apply_rotary_pos_emb_bsnd",
+    "local_swiglu",
+    "swiglu_activation",
     "apply_rotary_pos_emb_interleave",
     "apply_rotary_pos_emb_single",
     "apply_rotary_pos_emb_single_freqs",
@@ -95,6 +101,7 @@ __all__ = [
     "dsa_sparse_attention",
     "dsa_sparse_attention_rescale",
     "grouped_matmul",
+    "gated_residual",
     "chunk_gated_delta_rule",
     "fused_chunk_kda",
     "make_gram_newton_schulz",

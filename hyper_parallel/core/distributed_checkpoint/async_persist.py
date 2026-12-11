@@ -189,7 +189,7 @@ def _copy_tensor(obj):
 def _copy_dtensor(obj):
     """Stage a DTensor by copying its local shard to host memory, keeping mesh and placements."""
     staged_local = _copy_tensor_to_cpu(obj.to_local())
-    # ``shape`` is required for RaggedShard: an unevenly-sharded DTensor cannot
+    # ``shape`` is required for _RaggedShard: an unevenly-sharded DTensor cannot
     # recover its logical global shape from the local shard alone.
     result = DTensor.from_local(
         staged_local,
@@ -315,7 +315,7 @@ class AsyncSaveResponse:
                 self.process.join(timeout)
             if self.process.is_alive():
                 raise RuntimeError("async checkpoint process did not stop")
-        if self.join_thread is not None:
+        if self.join_thread is not None and self.join_thread.is_alive():
             self.join_thread.join(timeout)
             if self.join_thread.is_alive():
                 raise RuntimeError("async checkpoint result thread did not stop")
@@ -458,9 +458,10 @@ def execute_async_persist_with_gloo(
       state that is invalidated across ``fork``.  We never touch it.
     * A fresh ``gloo`` group is initialised via a ``TCPStore`` client on the training
       rendezvous itself (``master_addr:master_port``), namespaced by a ``PrefixStore``
-      keyed on this process name. The name carries a per-``async_save`` counter, so each
-      save gets its own key space on the same store; every rank must therefore reach the
-      same number of gloo saves, or the prefixes diverge and the rendezvous hangs.
+      keyed on this process name. The name includes the checkpoint
+      directory, so ranks stay aligned after partial process recovery without a collective.
+      All ranks must use the same directory string, and different saves on the same store
+      must use different directories.
     * After :func:`_save_impl` completes the gloo group is destroyed so resources
       are released cleanly.
 

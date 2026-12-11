@@ -151,7 +151,7 @@ def build_deepseek_v41_work_items(batch: Mapping[str, Any]) -> tuple[EncoderWork
     input_ids = batch.get("input_ids")
     if not torch.is_tensor(input_ids) or input_ids.ndim != 2 or input_ids.shape[0] != 1:
         raise ValueError(
-            "DeepSeek-V4.1 encoder parallel v1 requires micro_batch_size=1; "
+            "DeepSeek-V4.1 encoder parallel requires input flattened before CP to [1, sequence]; "
             f"input_shape={getattr(input_ids, 'shape', None)}"
         )
     present = [batch.get(name) is not None for name in _IMAGE_FIELDS]
@@ -208,12 +208,6 @@ class DeepseekV41VisionBridge:
         Args:
             options: Trainer microbatch and loss-layout settings.
         """
-        if options.get("micro_batch_size") != 1:
-            raise ValueError(
-                "encoder adapter does not support the requested micro batch; "
-                f"micro_batch_size={options.get('micro_batch_size')}; supported=(1,); "
-                "config_path=training.micro_batch_size"
-            )
         if options.get("loss_parallel"):
             raise NotImplementedError(
                 "unsupported encoder loss layout; config_path=accelerator.loss_parallel"
@@ -254,7 +248,7 @@ class DeepseekV41VisionBridge:
             Costs including attention, QKV/output projection, and SwiGLU.
         """
         width = self.vision.hidden_size
-        linear = sum(8 * width * width + 6 * width * block.mlp.w2.in_features
+        linear = sum(8 * width * width + 6 * width * block.mlp.intermediate_size
                      for block in self.vision.blocks)
         quadratic = 4 * len(self.vision.blocks) * width
         return {item.item_id: (quadratic * item.sequence_length ** 2 + linear * item.sequence_length)

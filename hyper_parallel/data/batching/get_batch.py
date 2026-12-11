@@ -21,12 +21,14 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 from hyper_parallel.data.batching.runtime_input import (
     AttentionRuntime,
     IndexedBoundaryResolver,
     OnlineBoundaryResolver,
     RuntimeInputAdapter,
 )
+from hyper_parallel.data.parallel.batch_parallel import broadcast_batch_mapping, flatten_packed_batch
 from hyper_parallel.data.constants import (
     OMNI_CP_TOKEN_FIELDS,
     OMNI_INTERNAL_FIELDS,
@@ -54,6 +56,7 @@ class OmniParallelBatch:
             mesh_context: Any,
             device: Any,
             pp_shared_data: bool = False,
+            mpipe: bool = False,
             runtime_input_adapter: RuntimeInputAdapter | None = None,
             dataloader_context: DataLoaderParallelContext | None = None,
             data_config: Mapping[str, Any] | None = None,
@@ -64,6 +67,7 @@ class OmniParallelBatch:
             mesh_context: Trainer mesh exposing TP, CP, and PP sizes.
             device: Destination model device.
             pp_shared_data: Whether pipeline stages share the source batch.
+            mpipe: Read vision payloads on their MPipe owner and share decoder fields.
             runtime_input_adapter: Provider of additional forward inputs.
             data_config: Dataset cache settings used by DataLoader ownership.
             dataloader_context: Shared ownership and transport policy from the Trainer.
@@ -74,8 +78,10 @@ class OmniParallelBatch:
         if runtime_input_adapter is not None and not isinstance(runtime_input_adapter, RuntimeInputAdapter):
             raise TypeError("OmniParallelBatch runtime_input_adapter must be a RuntimeInputAdapter")
 
-        if int(getattr(mesh_context, "pp_size", 1)) != 1 or pp_shared_data:
-            raise NotImplementedError("OmniParallelBatch does not support pipeline parallelism or pp_shared_data")
+        if pp_shared_data:
+            raise NotImplementedError("OmniParallelBatch does not support pp_shared_data")
+        # Each PP coordinate reads the same deterministic DP sample stream;
+        # TP broadcast and CP slicing remain local to that physical stage.
 
         source_config = data_config or {}
         self.parallel_context = dataloader_context or create_dataloader_parallel_context(
@@ -88,7 +94,9 @@ class OmniParallelBatch:
         ):
             raise ValueError("OmniParallelBatch requires an initialized process group for TP or CP")
 
+        self.mpipe_mesh = mesh_context.pp_mesh if mpipe else None
         self.device = device
+        self.statistics_callback = None
         self.sequence_parallel = bool(mesh_context.sequence_parallel)
         self.runtime_input_adapter = runtime_input_adapter
         self.cp_sharder = CPBatchSharder(self.parallel_context, token_fields=OMNI_CP_TOKEN_FIELDS)
@@ -101,6 +109,7 @@ class OmniParallelBatch:
             data_iterator: Any,
             *,
             external_batch: Mapping[str, Any] | None = None,
+            mpipe_owner: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Read on source owners, slice for CP, and distribute only if needed."""
         self._batch_index += 1
@@ -109,11 +118,30 @@ class OmniParallelBatch:
         if self.parallel_context.build_on_rank():
             logger.debug("Omni get_batch: batch=%d source_read_begin", self._batch_index, enabled=True)
             source_batch = external_batch if external_batch is not None else next(data_iterator)
-
             if not isinstance(source_batch, Mapping):
                 raise TypeError("Omni DataLoader must yield a mapping batch")
 
+            if self.mpipe_mesh is not None:
+                if mpipe_owner is None:
+                    raise ValueError("MPipe batch requires its visual owner rank")
+                fields = None
+                pixels = None
+                if self.mpipe_mesh.get_local_rank() == mpipe_owner:
+                    fields = dict(source_batch)
+                    pixels = fields.pop("pixel_values", None)
+                source_batch = broadcast_batch_mapping(fields, self.mpipe_mesh.get_group(), mpipe_owner, self.device)
+                if pixels is not None:
+                    source_batch["pixel_values"] = pixels
             normalized_batch = self._normalize_source_batch(source_batch)
+            report_statistics("dataset", self, batch=normalized_batch)
+            adapter = self.runtime_input_adapter
+            if (adapter is not None and adapter.requires_flattened_packed_batch
+                    and normalized_batch["input_ids"].shape[0] > 1):
+                normalized_batch = flatten_packed_batch(
+                    adapter.prepare_packed_batch(normalized_batch), normalized_batch["cu_seq_lens"],
+                    reset_position_ids=False, labels_are_shifted=False, token_fields=OMNI_CP_TOKEN_FIELDS,
+                    generate_position_ids="position_ids" not in adapter.runtime_input_fields(),
+                )
             local_batch = self.cp_sharder.shard(normalized_batch)
             logger.debug(
                 "Omni get_batch: batch=%d source_ready global_shape=%s local_shape=%s tp=%d cp=%d cp_rank=%d",
@@ -249,6 +277,7 @@ class TextParallelBatch:
             shared_storage=not bool(data_config.get("no_shared_storage", False)),
         )
         self.device = device
+        self.statistics_callback = None
         self.tokenizer = tokenizer
         self.data_config = dict(data_config)
         self.source_type = source_type
@@ -344,18 +373,33 @@ class TextParallelBatch:
         """
         canonical_batch = self._read_source_batch(data_iterator)
         cu_seq_lens = self._resolve_sequence_boundaries(canonical_batch)
-        cp_local_batch = self.cp_sharder.shard(canonical_batch)
+        if canonical_batch is not None:
+            report_statistics(
+                "dataset", self, batch={**canonical_batch, "cu_seq_lens": cu_seq_lens},
+                labels_are_shifted=self.labels_are_shifted,
+                eod_mask_loss=self.eod_mask_loss, eod_token_id=getattr(self.tokenizer, "eod", None),
+            )
+        cp_input = canonical_batch
+        if (canonical_batch is not None and self.runtime_input_adapter is not None
+                and self.runtime_input_adapter.requires_flattened_packed_batch
+                and canonical_batch["input_ids"].shape[0] > 1):
+            if not self.labels_are_shifted and "shift_labels" not in canonical_batch:
+                cp_input = {**canonical_batch, "loss_mask": self._build_loss_mask(canonical_batch)}
+            cp_input = flatten_packed_batch(
+                self.runtime_input_adapter.prepare_packed_batch(cp_input), cu_seq_lens,
+                reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
+            )
+        cp_local_batch = self.cp_sharder.shard(cp_input)
         parallel_batch = self.tp_broadcaster.broadcast(
             cp_local_batch,
             cu_seq_lens,
         )
         self._log_batch_flow(canonical_batch, parallel_batch)
 
-        position_ids = self._build_local_position_ids(
-            parallel_batch["input_ids"],
-            parallel_batch["cu_seq_lens"],
-        )
-        parallel_batch["position_ids"] = position_ids
+        if "position_ids" not in parallel_batch:
+            parallel_batch["position_ids"] = self._build_local_position_ids(
+                parallel_batch["input_ids"], parallel_batch["cu_seq_lens"],
+            )
 
         loss_mask = self._build_loss_mask(parallel_batch)
         parallel_batch["loss_mask"] = loss_mask
@@ -495,9 +539,13 @@ class TextParallelBatch:
 
     def _build_loss_mask(self, parallel_batch: Mapping[str, Any]) -> Any:
         """Build the local loss mask from labels and input IDs."""
-        loss_mask = (parallel_batch["labels"] >= 0).to(dtype=torch.int64)
+        targets = parallel_batch.get("shift_labels", parallel_batch["labels"])
+        loss_mask = (targets >= 0).to(dtype=torch.int64)
+        if "loss_mask" in parallel_batch:
+            loss_mask = loss_mask * parallel_batch["loss_mask"]
 
-        if self.eod_mask_loss:
+        # A source-side label shift already shifted the EOD/supervision mask.
+        if self.eod_mask_loss and (self.labels_are_shifted or "shift_labels" not in parallel_batch):
             eod_token_id = getattr(self.tokenizer, "eod", None)
 
             if eod_token_id is not None:
@@ -516,8 +564,8 @@ class TextParallelBatch:
             "labels": parallel_batch["labels"],
             "position_ids": parallel_batch["position_ids"],
         }
-        if self.labels_are_shifted:
-            model_inputs["shift_labels"] = parallel_batch["labels"]
+        if "shift_labels" in parallel_batch or self.labels_are_shifted:
+            model_inputs["shift_labels"] = parallel_batch.get("shift_labels", parallel_batch["labels"])
 
         runtime_inputs = runtime_inputs or {}
         collisions = set(model_inputs).intersection(runtime_inputs)
@@ -533,7 +581,9 @@ class TextParallelBatch:
             "labels": parallel_batch["labels"],
             "loss_mask": parallel_batch["loss_mask"],
         }
-        if self.labels_are_shifted:
-            loss_inputs["shift_labels"] = parallel_batch["labels"]
+        if "shift_labels" in model_inputs:
+            loss_inputs["shift_labels"] = model_inputs["shift_labels"]
+        if "logical_batch_size" in parallel_batch:
+            loss_inputs["logical_batch_size"] = parallel_batch["logical_batch_size"]
 
         return model_inputs, loss_inputs

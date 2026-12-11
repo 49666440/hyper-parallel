@@ -1,3 +1,6 @@
+# Portions copyright (c) Meta Platforms, Inc. and affiliates.
+# Licensed under the BSD-3-Clause license; see
+# Third_Party_Open_Source_Software_Notice.
 # Copyright 2026 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -56,18 +59,19 @@ __all__ = [
 import contextlib
 import copy
 import inspect
+import re
 import warnings
 from collections.abc import Callable, Generator
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List
 
 import torch
 from torch import nn
 from torch._decomp import get_decompositions
 from torch._guards import tracing, TracingContext
-from torch._subclasses import FakeTensorMode
+from torch._subclasses import FakeTensor, FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
@@ -76,6 +80,9 @@ from torch.nn.utils import stateless
 
 from ..mixed_precision import GraphMixedPrecision
 from .dynamic_shapes import InputGuards, build_symbolic_inputs
+
+if TYPE_CHECKING:
+    from hyper_parallel.compile.graph_shard_init import GraphInitShard
 
 # Older torch's make_fx predates record_stack_traces / record_module_stack
 # and rejects unknown kwargs; forward only the kwargs this torch supports.
@@ -90,6 +97,53 @@ _MAKE_FX_KWARGS: Dict[str, Any] = {
     for kw, val in (("record_stack_traces", True), ("record_module_stack", True))
     if kw in _MAKE_FX_PARAMS
 }
+
+
+def _install_module_stack_compat() -> None:
+    """Keep ``nn_module_stack`` on torch builds whose preserve path drops it.
+
+    torch 2.6/2.7 ``TracerBase.create_node`` copies ``current_meta`` onto every
+    node while ``preserve_node_meta()`` is active. That stale copy already has
+    an ``nn_module_stack`` key, so ``_ModuleStackTracer.create_node`` skips
+    filling in the real stack (``if "nn_module_stack" not in node.meta``) and
+    every node loses its module attribution. Without it the module-FQN graph
+    passes (activation checkpoint/swap, pipeline) become no-ops. Newer torch
+    keeps ``current_meta`` in sync, so forcing the live tracer stack there is
+    harmless; installing only below 2.9 avoids the extra work.
+    """
+    match = re.match(r"(\d+)\.(\d+)", getattr(torch, "__version__", ""))
+    if match is None or (int(match.group(1)), int(match.group(2))) >= (2, 9):
+        return
+    try:
+        from torch.fx.experimental.proxy_tensor import (  # pylint: disable=C0415
+            _ModuleStackTracer,
+        )
+    except ImportError:
+        return
+    if getattr(_ModuleStackTracer, "_hp_module_stack_compat", False):
+        return
+    original_create_node = _ModuleStackTracer.create_node
+
+    def create_node(self, *args, **kwargs):
+        node = original_create_node(self, *args, **kwargs)
+        stack = getattr(self, "module_stack", None)
+        if stack and node.op not in ("placeholder", "output"):
+            node.meta["nn_module_stack"] = {
+                key: (
+                    fqn,
+                    mod_cls.__module__ + "." + mod_cls.__qualname__
+                    if isinstance(mod_cls, type)
+                    else mod_cls,
+                )
+                for key, (fqn, mod_cls) in stack.items()
+            }
+        return node
+
+    _ModuleStackTracer.create_node = create_node
+    _ModuleStackTracer._hp_module_stack_compat = True
+
+
+_install_module_stack_compat()
 
 # Tensors and make_fx-safe primitives are allowed as graph leaves.
 # Everything else (callables, custom objects) must be captured in the
@@ -363,6 +417,30 @@ def _copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
         _copy_fwd_meta(fwd_node, node)
 
 
+def _propagate_module_stack_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
+    """Fill missing backward ``nn_module_stack`` from dataflow inputs.
+
+    On torch builds without the patched autograd engine (no per-node
+    ``seq_nr``), ``_copy_fwd_metadata_to_bw_nodes`` cannot map a backward node
+    to its forward producer, so backward nodes keep an empty module stack and
+    every module-FQN pass that inspects the backward half (swap prefetch
+    boundaries, pipeline stage attribution) silently finds nothing. A backward
+    op still consumes the saved forward activations of its own layer, so
+    inherit the stack from the first input that already carries one. Nodes are
+    visited in graph order, so backward chains propagate transitively.
+    """
+    for node in fx_g.graph.nodes:
+        if node.op != "call_function" or not node.meta.get("autograd_backward"):
+            continue
+        if node.meta.get("nn_module_stack"):
+            continue
+        for arg in _iter_node_args(node):
+            stack = arg.meta.get("nn_module_stack")
+            if stack:
+                node.meta["nn_module_stack"] = copy.copy(stack)
+                break
+
+
 def _iter_seq_nr_nodes(fx_g: torch.fx.GraphModule, backward: bool):
     """Yield ``seq_nr``-bearing call/get_attr nodes across all subgraphs.
 
@@ -524,6 +602,38 @@ def _annotate_fsdp_compute_dtypes(
             node.meta["fsdp_compute_dtype"] = dtype
 
 
+def _restore_logical_fake_parameters(
+    fake_mode: FakeTensorMode,
+    fake_args: tuple[Any, ...],
+    model_state: dict[str, torch.Tensor],
+    shards: dict[str, GraphInitShard],
+) -> tuple[Any, ...]:
+    """Give FX the pre-FSDP parameter shapes without allocating real tensors."""
+    if not shards:
+        return fake_args
+
+    logical_args = list(fake_args)
+    for index, (name, parameter) in enumerate(model_state.items()):
+        shard = shards.get(name)
+        if shard is None:
+            continue
+        value = torch.empty_strided(
+            shard.shape, shard.stride, device="meta",
+            dtype=parameter.dtype, requires_grad=parameter.requires_grad,
+        )
+        logical_args[index] = FakeTensor(fake_mode, value, parameter.device)
+    return tuple(logical_args)
+
+
+def logical_parameter_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:
+    """Return source shapes for parameters already materialized as FSDP shards."""
+    shards = getattr(model, "_graph_init_shards", {})
+    return {
+        name: shards[name].shape if name in shards else tuple(parameter.shape)
+        for name, parameter in model.named_parameters()
+    }
+
+
 def trace_model_graph(  # pylint: disable=too-many-locals
     model: torch.nn.Module,
     train_fn: Callable,
@@ -567,14 +677,11 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     state_is_param = [fqn in param_fqns for fqn in state_fqns]
     state_flat, state_spec = torch.utils._pytree.tree_flatten({"model": model_state})
 
-    # user_inputs is a plain dict so the traced closure unpacks it back into
+    # inputs is a plain dict so the traced closure unpacks it back into
     # train_fn's keyword arguments.
-    user_inputs = inputs
-    user_inputs_flat, user_inputs_spec = torch.utils._pytree.tree_flatten(user_inputs)
+    user_inputs_flat, user_inputs_spec = torch.utils._pytree.tree_flatten(inputs)
 
     _validate_trace_leaves([*state_flat, *user_inputs_flat])
-
-    full_args = list(state_flat) + list(user_inputs_flat)
 
     if not isinstance(dynamic, bool):
         raise ValueError("dynamic must be a bool")
@@ -583,7 +690,9 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         fake_mode, fake_args = build_symbolic_inputs(state_flat, inputs, dynamic_arg_dims)
     else:
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=ShapeEnv(), static_shapes=True)
-        fake_args = tuple(_fakeify_input(fake_mode, value) for value in full_args)
+        fake_args = tuple(_fakeify_input(fake_mode, value) for value in (*state_flat, *user_inputs_flat))
+    shards = getattr(model, "_graph_init_shards", {})
+    fake_args = _restore_logical_fake_parameters(fake_mode, fake_args, model_state, shards)
     num_state_inputs = len(state_flat)
 
     _fwd_bwd_fn, loss_dict_keys_box = _make_fwd_bwd_fn(  # pylint: disable=C0103
@@ -633,6 +742,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # already tagged backward nodes); on stock torch it is a no-op because
     # backward nodes carry no ``seq_nr`` that collides with a forward one.
     _copy_fwd_metadata_to_bw_nodes(traced_graph)
+    _propagate_module_stack_to_bw_nodes(traced_graph)
 
     # Expose the state layout on the GraphModule so downstream passes can
     # identify which leading placeholders are parameters/buffers, and the
@@ -652,9 +762,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     traced_graph.loss_dict_keys = list(loss_dict_keys_box)
 
     param_names = [name for name, _ in model.named_parameters() if _.requires_grad]
-    param_shapes = {
-        name: tuple(param.shape) for name, param in model.named_parameters()
-    }
+    param_shapes = logical_parameter_shapes(model)
 
     num_layers = 0
     if hasattr(model, "layers"):

@@ -20,6 +20,7 @@ from typing import Any
 
 from torch import Tensor, nn
 
+from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import validate_ep_layout
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig, GroupedExpertsModule, match_grouped_experts_inputs,
@@ -36,6 +37,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
         module_fqn: str = "", context: Any = None, moonep_replica_capacity: int | None = None,
         overlap_shared_expert: bool = True,
+        activation_dtype: str = "input", swiglu_limit: float | None = None,
     ) -> None:
         """Construct the shared algorithm without acquiring runtime resources.
 
@@ -46,8 +48,13 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             context: Builder-provided model configuration and initialization facts.
             moonep_replica_capacity: Remote expert slots per rank; None means E/EP.
             overlap_shared_expert: Enable context-owned shared FC1/FC2 scheduling.
+            activation_dtype: SwiGLU precision when adopting a packed source without a canonical config.
+            swiglu_limit: Clamp override when adopting a packed source without a canonical config.
         """
-        super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
+        super().__init__(
+            config=config, module=module, module_fqn=module_fqn, context=context,
+            activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
+        )
         self.moonep_replica_capacity = moonep_replica_capacity
         self.overlap_shared_expert = overlap_shared_expert
         self.ep_context: MoonEPContext | None = None
@@ -85,6 +92,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         topk_ids, topk_weights = match_grouped_experts_inputs(topk_ids, topk_weights, kwargs)
         output_shape = tuple(hidden_states.shape)
         hidden_states = self.validate_and_flatten_inputs(hidden_states, topk_ids, topk_weights)
+        report_statistics("expert_routes", self, indices=topk_ids, attempted=topk_ids.numel())
         hidden, ids, _, weights, source_inverse = self.permute(hidden_states, topk_ids, topk_weights)
         plan = self.ep_context.plan(ids)
         gate, down = self.gate_up_proj, self.down_proj

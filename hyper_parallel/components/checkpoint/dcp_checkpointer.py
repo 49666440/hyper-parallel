@@ -25,6 +25,7 @@ import gc
 import logging
 import os
 from functools import partial
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -48,6 +49,7 @@ from hyper_parallel.core.distributed_checkpoint import (
     load as dcp_load,
     save as dcp_save,
 )
+from hyper_parallel.core.distributed_checkpoint.filesystem_storage import FileSystemReader
 from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict
 from hyper_parallel.core.optimizer.adamw import AdamW as HyperAdamW
 from hyper_parallel.core.optimizer.muon import Muon as HyperMuon
@@ -154,6 +156,22 @@ def _prepare_main_param_state_for_dcp_load(
             )
 
 
+def _prune_missing_extra_state(state: Dict[str, Any], available: set[str], prefix: str = "extra_state") -> None:
+    """Keep fresh restore templates from masquerading as absent saved progress.
+
+    Args:
+        state: Mutable loading template whose missing fields must be removed.
+        available: Persisted extra-state leaf names.
+        prefix: Flattened name of the current subtree.
+    """
+    for key in list(state):
+        name = f"{prefix}.{key}"
+        if not any(entry == name or entry.startswith(name + ".") for entry in available):
+            del state[key]
+        elif isinstance(state[key], dict):
+            _prune_missing_extra_state(state[key], available, name)
+
+
 class _ModelStrictLoadPlanner(StandardLoadPlanner):
     """Allow partial optimizer state while still requiring a complete model.
 
@@ -182,11 +200,21 @@ class _ModelStrictLoadPlanner(StandardLoadPlanner):
             metadata: Any,
             **kwargs: Any,
     ) -> None:
-        """Normalize optional optimizer state before flattening the load skeleton."""
+        """Normalize optional state before flattening the load skeleton.
+
+        Args:
+            state_dict: Model, optimizer and optional extra-state loading template.
+            metadata: Persisted checkpoint metadata.
+            **kwargs: Planner configuration forwarded to the base implementation.
+        """
         _prepare_main_param_state_for_dcp_load(
             state_dict,
             set(metadata.state_dict_metadata),
         )
+        extra = state_dict.get("extra_state")
+        if isinstance(extra, dict):
+            extra_keys = {key for key in metadata.state_dict_metadata if key.startswith("extra_state.")}
+            _prune_missing_extra_state(extra, extra_keys)
         super().configure_planner(state_dict, metadata, **kwargs)
 
     def build_local_plan(self) -> Any:
@@ -326,7 +354,8 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
         optimizer: Optimizer whose state is materialized.
 
     Returns:
-        Whether the optimizer now carries per-parameter state.
+        Whether every leaf with trainable parameters carries per-parameter state.
+        Empty or fully frozen leaves need no state allocation and are ignored.
     """
     leaf_optimizers = _leaf_optimizers(optimizer)
     if all(leaf_optimizer.state for leaf_optimizer in leaf_optimizers):
@@ -337,8 +366,7 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
         for leaf_optimizer in leaf_optimizers
         if not leaf_optimizer.state
     }
-    if any(not params for params in leaf_parameters.values()):
-        return False
+    leaf_parameters = {leaf: params for leaf, params in leaf_parameters.items() if params}
     if any(
             param.grad is not None
             for params in leaf_parameters.values()
@@ -362,7 +390,7 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
         finally:
             _restore_optimizer_hyperparams(leaf_optimizer, saved_hyperparams)
 
-    return all(leaf_optimizer.state for leaf_optimizer in leaf_optimizers)
+    return all(leaf_optimizer.state for leaf_optimizer in leaf_parameters)
 
 
 class DistributedCheckpointer(CheckpointerBase):
@@ -487,14 +515,19 @@ class DistributedCheckpointer(CheckpointerBase):
         return found
 
     def find_latest_checkpoint(self, checkpoint_dir: str) -> Optional[str]:
-        """Find the newest complete checkpoint under ``checkpoint_dir``.
+        """Return a complete checkpoint itself or the newest one under its root.
 
         The pointer file written after each save answers this in one read. It is
         only a cache, though --- checkpoints produced before it existed, or
         copied in by hand, are still found by scanning the directory. A
         checkpoint interrupted mid-save has no DCP metadata and is skipped by
         both paths, so resume never lands on a half-written one.
+
+        Args:
+            checkpoint_dir: Concrete checkpoint directory or root containing saved steps.
         """
+        if self._is_complete(checkpoint_dir):
+            return checkpoint_dir
         from_pointer = self._read_latest_pointer(checkpoint_dir)
         if from_pointer is not None:
             return from_pointer
@@ -664,13 +697,27 @@ class DistributedCheckpointer(CheckpointerBase):
         strict_model: bool = True,
         extra_state_skeleton: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Fill ``state`` from ``path``; see :meth:`CheckpointerBase.load`."""
+        """Fill ``state`` from ``path``; see :meth:`CheckpointerBase.load`.
+
+        Args:
+            path: Checkpoint directory to read.
+            state: Payload whose existing tensors receive the stored values.
+            strict_model: Require all requested model keys to exist on disk.
+            extra_state_skeleton: Training state template, or None to skip it.
+
+        Returns:
+            The populated state payload.
+        """
         self.maybe_wait_for_async_save()
 
         # Auto-detect the layout the checkpoint was written with, so the
         # configured ``extra_state_per_rank`` may differ from the producing run.
         extra_state_file = self._extra_state_path(path, _get_rank())
         from_file = os.path.isfile(extra_state_file)
+        rank_file_missing = not from_file
+        if rank_file_missing and extra_state_skeleton is not None:
+            extra_state_file = self._extra_state_path(path, 0)
+            from_file = os.path.isfile(extra_state_file)
 
         if extra_state_skeleton is not None and not from_file:
             skeleton = dict(extra_state_skeleton)
@@ -691,11 +738,78 @@ class DistributedCheckpointer(CheckpointerBase):
             state["extra_state"] = self._read_extra_state(
                 path, state, extra_state_file, from_file
             )
+            if rank_file_missing and from_file:
+                # Rank zero supplies common progress, but cannot supply another rank's RNG.
+                state["extra_state"].pop("rng_state", None)
 
         # Hold every rank here until all of them have finished reading, so no
         # rank starts training against a checkpoint others are still loading.
         _barrier()
         return state
+
+    def validate_model_keys(self, path: str, expected_keys: set[str], *,
+                            allowed_extra_keys: Optional[set[str]] = None) -> None:
+        """Check the global trainable namespace before a PEFT restore mutates live tensors.
+
+        Args:
+            path: Checkpoint directory containing shared or rank-local DCP metadata.
+            expected_keys: Required model state keys requested by this rank, without a model prefix.
+            allowed_extra_keys: Known local state allowed in the checkpoint but not loaded.
+                None requires an exact match of the global trainable namespace.
+        """
+        available, error = set(), None
+        try:
+            reader = FileSystemReader(path)
+            shared = os.path.isfile(os.path.join(path, _DCP_METADATA_FILE))
+            metadata = reader.load_metadata(**({} if shared else {"rank": _get_rank()}))
+            available = {key.removeprefix("model.") for key in metadata.state_dict_metadata
+                         if key.startswith("model.")}
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # Every rank must reach the same preflight exchange even if its storage read fails.
+            error = f"{type(exc).__name__}: {exc}"
+        local = (set(expected_keys), set(allowed_extra_keys or ()), available, error)
+        inventories = [local]
+        if dist.is_available() and dist.is_initialized():
+            inventories = [None] * dist.get_world_size()
+            dist.all_gather_object(inventories, local)
+        required_sets, optional_sets, persisted_sets, read_errors = zip(*inventories)
+        errors = [message for message in read_errors if message is not None]
+        if errors:
+            raise RuntimeError(f"Cannot validate PEFT checkpoint model keys: {errors}")
+        expected = set().union(*required_sets)
+        allowed = set().union(*optional_sets)
+        persisted = set().union(*persisted_sets)
+        missing = sorted(f"model.{key}" for key in expected - persisted)
+        unexpected = sorted(f"model.{key}" for key in persisted - expected - allowed)
+        if missing or unexpected:
+            raise RuntimeError(
+                "PEFT checkpoint trainable keys differ from the current model: "
+                f"missing={missing[:10]}, unexpected={unexpected[:10]}"
+            )
+
+    def load_rank_dataloader_states(self, path: str, global_step: int,
+                                    reader_ranks: Optional[range] = None) -> list[dict[str, Any]]:
+        """Read saved data streams, including ranks absent from the current mesh.
+
+        Args:
+            path: Complete checkpoint step directory.
+            global_step: Expected committed optimizer step.
+            reader_ranks: One producing rank per saved DP lane, when known.
+        """
+        if reader_ranks is None:
+            files = sorted((Path(path) / _EXTRA_STATE_DIR).glob("extra_state_rank_*.pt"))
+            if not files:
+                raise ValueError("Elastic Online resume requires checkpoint.save_extra_state_per_rank=true")
+        else:
+            files = [Path(self._extra_state_path(path, rank)) for rank in reader_ranks]
+        states = []
+        for file in files:
+            extra = torch.load(file, map_location="cpu", weights_only=False, mmap=True)
+            if extra["global_step"] != global_step:
+                raise ValueError("Checkpoint rank states belong to different optimizer steps")
+            if extra.get("train_dataloader"):
+                states.append(extra["train_dataloader"])
+        return states
 
     def _read_extra_state(
         self,

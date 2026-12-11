@@ -28,19 +28,30 @@ from typing import Any, Dict, Literal, Optional, Union
 
 import torch
 from torch import nn
+
 from hyper_parallel import DTensor
+from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.activation_memory import ActivationWrapper
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.core.fully_shard.hsdp_utils import get_hsdp_state
 from hyper_parallel.high_availability.group_registry import is_recovery_bootstrapping
-from hyper_parallel.components.modules.megakernel_utils import prepare_module_runtimes
+from hyper_parallel.components.modules.runtime import prepare_module_runtimes
+from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
     HuggingFaceCheckpointer,
+)
+
+from hyper_parallel.components.peft.state_dict import load_lora_weights
+from hyper_parallel.components.peft.injection import get_lora_build_state, prepare_lora, validate_lora_sharding
+from hyper_parallel.components.peft.loading import (
+    compose_lora_weight_mapping, initialize_lora, make_lora_initializers,
 )
 
 from hyper_parallel.models._transformers.checkpoint_loader import (
     _finalize_model_loading,
 )
 from hyper_parallel.models.build_options import CompileConfig
+from hyper_parallel.models.pipeline import partition_model
 from hyper_parallel.models.materialization import (
     MaterializationContext,
     rebuild_materialized_state,
@@ -246,6 +257,19 @@ def _has_module_owned_layouts(model):
     return any(boundary.info.resolved.sharding is not None for boundary in collect_family_modules(model))
 
 
+def _prune_pipeline_parameter_contracts(model: nn.Module, plan: Any) -> None:
+    """Remove only parameter contracts retired by the pipeline partition installer."""
+    removed = getattr(model, "_hp_pipeline_removed_parameters", frozenset())
+    if not removed:
+        return
+    for fqn, spec in plan.modules.items():
+        if spec.params is not None:
+            spec.params = {
+                name: layout for name, layout in spec.params.items()
+                if (f"{fqn}.{name}" if fqn else name) not in removed
+            }
+
+
 def _plan_and_apply_sharding(
     model: nn.Module,
     mesh,
@@ -286,6 +310,8 @@ def _plan_and_apply_sharding(
         sequence_parallel=mesh.sequence_parallel,
         loss_parallel=mesh.loss_parallel,
     )
+    _prune_pipeline_parameter_contracts(model, plan)
+    validate_lora_sharding(model, plan)
     model, source_shard_info = apply_sharding_plan(
         model,
         plan,
@@ -314,9 +340,13 @@ def _move_model_to_device(
 
 
 def _to_empty_preserving_nonpersistent_buffers(model: nn.Module, device: torch.device) -> None:
-    """Materialize parameters without discarding config-derived buffers."""
+    """Materialize storage while preserving parameter aliases and config-derived buffers."""
     snapshots = []
+    parameter_slots: dict[int, list[tuple[nn.Module, str]]] = {}
     for module in model.modules():
+        for name, parameter in module._parameters.items():  # pylint: disable=W0212
+            if parameter is not None:
+                parameter_slots.setdefault(id(parameter), []).append((module, name))
         for name in module._non_persistent_buffers_set:  # pylint: disable=W0212
             buffer = module._buffers.get(name)  # pylint: disable=W0212
             if buffer is None:
@@ -338,6 +368,14 @@ def _to_empty_preserving_nonpersistent_buffers(model: nn.Module, device: torch.d
             snapshots.append((module, name, buffer.detach().clone()))
 
     model.to_empty(device=device)
+    # Module._apply may replace a shared meta Parameter separately in each slot.
+    # Preserve only aliases that still exist after distributed wrapping.
+    for slots in parameter_slots.values():
+        if len(slots) > 1:
+            owner, name = slots[0]
+            parameter = owner._parameters[name]  # pylint: disable=W0212
+            for module, name in slots[1:]:
+                module._parameters[name] = parameter  # pylint: disable=W0212
     for module, name, buffer in snapshots:
         current = module._buffers[name]  # pylint: disable=W0212
         module._buffers[name] = buffer.to(device=current.device)  # pylint: disable=W0212
@@ -394,13 +432,10 @@ def _apply_model_method_replacements(model: nn.Module, distributed_setup: Any, l
 
 
 def _apply_pre_sharding_features(
-    peft_config: Optional[Any],
     qat_config: Optional[Any],
     fp8_config: Optional[Any],
 ) -> None:
     """Apply or report optional features that precede sharding."""
-    if peft_config is not None:
-        logger.warning("PEFT injection not implemented in stub")
     if qat_config is not None:
         logger.warning("QAT not implemented in stub")
     if fp8_config is not None:
@@ -472,6 +507,9 @@ def _apply_activation_features(
     compile_for_execution: bool,
 ) -> nn.Module:
     """Apply the unified activation-checkpoint configuration."""
+    for parameter in model.parameters():
+        if not hasattr(parameter, "fsdp_full_recompute"):
+            parameter.fsdp_full_recompute = False
     activation_checkpoint_mode = getattr(activation_checkpoint, "mode", None)
     if activation_checkpoint is not None and activation_checkpoint_mode != "off":
         model = _apply_activation_checkpointing(
@@ -484,6 +522,9 @@ def _apply_activation_features(
         if provider is not None:
             if not callable(provider):
                 raise TypeError("ModelAdapterSpec.activation_checkpointing must be callable")
+            # Model-owned checkpoint code may replay weights outside our wrappers.
+            for parameter in model.parameters():
+                parameter.fsdp_full_recompute = True
             result = provider(model)
             if result is not None:
                 raise TypeError(
@@ -502,7 +543,9 @@ def _materialize_and_load_model(
     weights_mapping: Any,
 ) -> nn.Module:
     """Materialize model storage and load or initialize meta-device weights."""
+    timers = get_timers()
     model = _move_model_to_device(model, is_meta_device, device)
+    lora_state = get_lora_build_state(model)
     if is_recovery_bootstrapping():
         # Peers are parked in MindIO. Only allocate persistent local shards;
         # repair installs their values before the first model collective.
@@ -511,6 +554,7 @@ def _materialize_and_load_model(
             external.materialize_for_recovery()
         return model
     if not is_meta_device:
+        initialize_lora(model, lora_state)
         return model
     external = get_model_external_state(model)
     external_result = None
@@ -523,12 +567,15 @@ def _materialize_and_load_model(
         if external_result.target_fqns != frozenset(external.parameters):
             raise RuntimeError("External materialization did not cover exactly its parameters")
     if load_base_model:
+        _attach_source_checkpoint_layouts(model)
         state = {"model": model}
+        timers("pretrained_weights_load").start()
         HuggingFaceCheckpointer(weights_mapping=weights_mapping).load(
             pretrained_path, state, strict_model=False,
             external_target_fqns=(external_result.target_fqns if external_result else frozenset()),
             claimed_source_keys=(external_result.source_keys if external_result else frozenset()),
         )
+        timers("pretrained_weights_load").stop()
         load_report = state["load_report"]
         if external_result is not None:
             load_report = type(load_report)(
@@ -536,13 +583,25 @@ def _materialize_and_load_model(
                 missing_keys=load_report.missing_keys,
                 unexpected_keys=load_report.unexpected_keys,
             )
-        load_report = _finalize_model_loading(model, load_report, strict=True)
+        load_report = _finalize_model_loading(
+            model, load_report, strict=True, parameter_initializers=make_lora_initializers(lora_state),
+        )
         model._hp_checkpoint_load_report = load_report  # pylint: disable=protected-access
         reason = "checkpoint_load"
     else:
         fingerprint = getattr(external, "weight_digests", None)
         before_init = fingerprint() if fingerprint is not None else None
-        _initialize_model_weights(model)
+        timers("weights_initialize").start()
+        if getattr(model, "_graph_init_shards", None):
+            # Keep the optional graph package out of non-graph model builds.
+            from hyper_parallel.compile.graph_shard_init import shard_initialization_context  # pylint: disable=C0415
+
+            with shard_initialization_context(model):
+                _initialize_model_weights(model)
+        else:
+            _initialize_model_weights(model)
+        initialize_lora(model, lora_state)
+        timers("weights_initialize").stop()
         if fingerprint is not None and fingerprint() != before_init:
             raise RuntimeError("External model parameters changed during ordinary weight initialization")
         reason = "random_init"
@@ -557,6 +616,25 @@ def _materialize_and_load_model(
     if external is not None:
         external.check_identities()
     return model
+
+
+def _attach_source_checkpoint_layouts(model: nn.Module) -> None:
+    """Describe graph TP/EP local storage before the compiler exists.
+
+    Materialization replaces meta parameters, so attach layouts to the live
+    tensors immediately before pretrained loading. Eager FSDP already owns
+    its parameter layouts and does not expose ``_source_shard_info``.
+    """
+    for name, (placements, mesh) in (getattr(model, "_source_shard_info", None) or {}).items():
+        if mesh is None or not any(placement.is_shard() for placement in placements):
+            continue
+        parameter = model.get_parameter(name)
+        if isinstance(parameter, DTensor):
+            continue
+        layout = Layout.from_device_mesh(mesh)
+        layout.set_placements(tuple(placements))
+        layout.placement_to_tensor_map(parameter.ndim)
+        parameter._sharding_spec = layout  # pylint: disable=protected-access
 
 
 def _validate_external_state_build(external: Any, compile_for_execution: bool,
@@ -658,6 +736,10 @@ def _apply_fsdp2_with_external(
 ) -> nn.Module:
     """Wrap FSDP2 around the model, excluding external-state parameters."""
     ignored_params = set(external.parameters.values()) if external is not None else None
+    placement_factory = None
+    low_precision = getattr(model, "_hp_module_build_context", {}).get("low_precision")
+    if fsdp2_manager is not None and getattr(low_precision, "enabled", False):
+        placement_factory = build_quantized_shard_placement
     # Step 10: both dual modes use FSDP2. In validate mode the parameters stay
     # as DTensors, and FSDP derives their source layouts directly.
     model = _apply_fsdp2(
@@ -665,6 +747,7 @@ def _apply_fsdp2_with_external(
         fsdp2_manager,
         source_shard_info,
         ignored_params=ignored_params,
+        placement_factory=placement_factory,
     )
     if fsdp2_manager is None and source_shard_info is not None:
         # Local graph parameters retain the planner's source layout for
@@ -680,10 +763,54 @@ def _finalize_materialized_model(model: nn.Module, model_init_dtype: Optional[st
     # Final dtype conversion belongs to the atomic build (05 stage-5 item
     # 5): the Trainer never patches model dtype after construction.
     apply_model_init_dtype(model, model_init_dtype)
+    # Parameter swapping during dtype conversion drops Python tensor attributes.
+    # Restore graph source layouts for verification and pre-compile export.
+    _attach_source_checkpoint_layouts(model)
     validate_materialized_modules(model)
     prepare_module_runtimes(model)
     if external is not None:
         external.check_identities()
+
+
+def _apply_pipeline_partition(model: nn.Module, distributed_setup: Any, compile_config: Any, mesh: Any) -> None:
+    """Install the eager model partition before sharding and materialization."""
+    pipeline_config = getattr(distributed_setup, "pipeline_config", None)
+    graph_mode_requested = compile_config is not None and compile_config.selects_graph_compiler()
+    if pipeline_config is not None and not graph_mode_requested:
+        partition_model(model, mesh, pipeline_config, distributed_setup.pipeline_chunk_index)
+
+
+def _validate_legacy_activation_options(options: dict[str, Any]) -> None:
+    """Reject legacy activation options before building the model."""
+    unsupported_activation_options = sorted(
+        set(options) & {
+            "activation_swap",
+            "activation_checkpoint_selection",
+            "allow_cache_entry_mutation",
+            "swap_inputs",
+        }
+    )
+    if unsupported_activation_options:
+        raise ValueError(
+            "unsupported legacy activation options: "
+            f"{unsupported_activation_options}"
+        )
+
+
+def _apply_parameter_adaptation(model, freeze_config, peft_config, mesh, pretrained_path):
+    """Apply freezing and optional LoRA before parameter layout planning."""
+    if freeze_config is not None:
+        _apply_parameter_freezing(model, freeze_config)
+    if peft_config is None:
+        return None
+    if is_recovery_bootstrapping() or getattr(resolve_model_adapter(model), "external_state", None) is not None:
+        raise ValueError("LoRA does not yet support recovery bootstrapping or external model state")
+    if any(getattr(mesh, axis + "_size", 1) != 1 for axis in ("tp", "cp", "pp")):
+        raise ValueError("LoRA currently supports FSDP/HSDP and EP with TP=CP=PP=1")
+    state = prepare_lora(model, peft_config)
+    setattr(model, "_hp_lora_base_source",
+            pretrained_path or getattr(getattr(model, "config", None), "_name_or_path", ""))
+    return state
 
 
 def apply_model_infrastructure(
@@ -736,25 +863,13 @@ def apply_model_infrastructure(
 
     """
 
-    unsupported_activation_options = sorted(
-        set(kwargs) & {
-            "activation_swap",
-            "activation_checkpoint_selection",
-            "allow_cache_entry_mutation",
-            "swap_inputs",
-        }
-    )
-    if unsupported_activation_options:
-        raise ValueError(
-            "unsupported legacy activation options: "
-            f"{unsupported_activation_options}"
-        )
+    _validate_legacy_activation_options(kwargs)
 
     distributed_setup = kwargs.get("distributed_setup")
     compile_config, compile_for_execution = _resolve_compile_config(
         compile_config, validate_placement, fsdp2_manager
     )
-    _apply_pre_sharding_features(peft_config, qat_config, fp8_config)
+    _apply_pre_sharding_features(qat_config, fp8_config)
 
     model, weights_mapping = _maybe_apply_module_replacements(
         model, distributed_setup, low_precision_config, load_base_model,
@@ -764,18 +879,20 @@ def apply_model_infrastructure(
 
     _tie_model_weights_before_parallelism(model)
 
-    if freeze_config is not None:
-        _apply_parameter_freezing(model, freeze_config)
-
+    lora_state = _apply_parameter_adaptation(model, freeze_config, peft_config, mesh, pretrained_path)
+    weights_mapping = compose_lora_weight_mapping(weights_mapping, lora_state, model)
     _apply_model_method_replacements(model, distributed_setup, low_precision_config)
+
+    _apply_pipeline_partition(model, distributed_setup, compile_config, mesh)
 
     # Steps 7-8: plan and apply parameter/activation layouts.
     model, source_shard_info = _plan_and_apply_sharding(
         model, mesh, sharding_planner, is_hf_model, validate_placement,
     )
 
+    graph_mode_requested = compile_config is not None and compile_config.selects_graph_compiler()
     # The joint graph applies activation recomputation after tracing.
-    if compile_config is None or not compile_config.selects_graph_compiler():
+    if not graph_mode_requested:
         model = _apply_activation_features(
             model,
             activation_checkpoint,
@@ -785,6 +902,14 @@ def apply_model_infrastructure(
         model, mesh, source_shard_info, device, is_meta_device, model_init_dtype,
         validate_placement, compile_for_execution, distributed_setup, fsdp2_manager,
     )
+    if graph_mode_requested and fsdp2_manager is None:
+        # Keep the graph package out of eager and per-layer torch.compile builds.
+        from hyper_parallel.compile.graph_shard_init import maybe_shard_meta_parameters  # pylint: disable=C0415
+
+        maybe_shard_meta_parameters(
+            model, mesh, distributed_setup, source_shard_info, is_meta_device=is_meta_device,
+            load_base_model=load_base_model, validate_placement=validate_placement, external=external,
+        )
     model = _apply_fsdp2_with_external(model, fsdp2_manager, source_shard_info, external)
 
     model = _materialize_and_load_model(
@@ -793,6 +918,8 @@ def apply_model_infrastructure(
     )
 
     _finalize_materialized_model(model, model_init_dtype, external)
+    if lora_state is not None and lora_state.options.adapter_path:
+        load_lora_weights(model, lora_state.options.adapter_path)
 
     if compile_for_execution:
         model = apply_compile(model, compile_config)
@@ -884,7 +1011,9 @@ def _validate_model_state_dtype(
         )
         if id(tensor) not in external_ids
         and (tensor.is_floating_point() or id(tensor) in fp32_ids)
-        and tensor.dtype != (torch.float32 if id(tensor) in fp32_ids else target_dtype)
+        and getattr(tensor, "_model_init_dtype", tensor.dtype) != (
+            torch.float32 if id(tensor) in fp32_ids else target_dtype
+        )
         and name not in preserved_buffers
     ]
     if mismatched:

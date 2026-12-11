@@ -18,18 +18,19 @@
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from examples.torch.module_family.config import (
-    MegaMhcConfig, SpatialMergeProjectorConfig, RotaryEmbeddingConfig, RMSNormConfig,
+    MegaMhcConfig, SpatialMergeProjectorConfig, RotaryEmbeddingConfig,
     SwiGLUMLPConfig, SharedExpertConfig, GateConfig, EngramConfig,
 )
 from hyper_parallel.components.modules import (
     MegaMhc, SpatialMergeProjector, RotaryEmbedding, RMSNorm, OffsetRMSNorm,
-    SwiGLUMLP, SharedExpert, Gate, Engram, get_family_build_info,
+    MLP, SharedExpert, Gate, Engram, get_family_build_info,
 )
 from hyper_parallel.components.modules.moe.router import GateModule
 from hyper_parallel.components.modules.mhc.mega_mhc import MegaMhcModule, FusedMegaMhcModule
@@ -39,6 +40,7 @@ from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from tests.common.mark_utils import arg_mark
+from tests.common.rms_norm_reference import rms_norm_reference
 
 
 class TestAdditionalFamilies(unittest.TestCase):
@@ -178,29 +180,37 @@ class TestAdditionalFamilies(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_eager_norm_and_clamped_mlp_shared(self):
         """Feature: Additional families.
-        Description: Ordinary norm and clamped activation retain dtype and gradient contracts.
-        Expectation: Eager norm and clamped mlp shared.
+        Description: A Torch kernel stand-in verifies norm dtype and gradients alongside native clamped MLPs.
+        Expectation: Normalization contracts and clamped MLP/shared components match independent formulas.
         """
         for factory in (RMSNorm, OffsetRMSNorm):
-            member = factory(config=RMSNormConfig(8))
+            member = factory(hidden_size=8, eps=1e-5)
             x = torch.randn(2, 8, dtype=torch.bfloat16, requires_grad=True)
             expected = (x.float() / (x.float().square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(x.dtype)
-            torch.testing.assert_close(member(x), expected)
-            member(x).sum().backward()
+            with patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                       side_effect=rms_norm_reference):
+                torch.testing.assert_close(member(x), expected)
+                member(x).sum().backward()
             self.assertTrue(torch.isfinite(x.grad).all())
-        for factory, config in ((SwiGLUMLP, SwiGLUMLPConfig(4, 6, swiglu_limit=0.2)),
+        for factory, config in ((MLP, SwiGLUMLPConfig(4, 6, swiglu_limit=0.2)),
                                 (SharedExpert, SharedExpertConfig(4, 6, swiglu_limit=0.2))):
             member = factory(config=config)
             x = torch.randn(3, 4, requires_grad=True)
-            packed = F.linear(x, member.linear_fc1.weight)
-            gate, up = packed.float().chunk(2, -1)
-            expected = F.linear(F.silu(gate.clamp(max=0.2)) * up.clamp(-0.2, 0.2), member.linear_fc2.weight)
+            if factory is MLP:
+                gate, up = F.linear(x, member.gate_proj.weight).float(), F.linear(x, member.up_proj.weight).float()
+                down_weight = member.down_proj.weight
+            else:
+                gate, up = F.linear(x, member.linear_fc1.weight).float().chunk(2, -1)
+                down_weight = member.linear_fc2.weight
+            expected = F.linear(F.silu(gate.clamp(max=0.2)) * up.clamp(-0.2, 0.2), down_weight)
             torch.testing.assert_close(member(x), expected)
             member(x).sum().backward()
-            self.assertTrue(torch.isfinite(member.linear_fc1.weight.grad).all())
-            if factory is SwiGLUMLP:
-                adopted = SwiGLUMLP(module=member)
-                self.assertIs(adopted.linear_fc1.weight, member.linear_fc1.weight)
+            self.assertTrue(all(torch.isfinite(parameter.grad).all() for parameter in member.parameters()))
+            if factory is MLP:
+                adopted = MLP(module=member)
+                self.assertIs(adopted.gate_proj.weight, member.gate_proj.weight)
+                self.assertIs(adopted.up_proj.weight, member.up_proj.weight)
+                self.assertIs(adopted.down_proj.weight, member.down_proj.weight)
                 self.assertEqual(adopted.make_transforms(), [])
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
@@ -286,20 +296,15 @@ class TestAdditionalFamilies(unittest.TestCase):
         torch.testing.assert_close(parallel, actual)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_packed_mlp_source_and_clamp(self):
+    def test_packed_mlp_source_requires_conversion(self):
         """Feature: Additional families.
-        Description: Packed model weights retain identity and reversible checkpoint names.
-        Expectation: Packed mlp source and clamp.
+        Description: The separate MLP contract requires explicit conversion of packed model weights.
+        Expectation: Packed sources fail construction with the missing projection names.
         """
         source = nn.Module()
         source.w1, source.w2 = nn.Linear(4, 12), nn.Linear(6, 4)
+        source.config = SimpleNamespace(hidden_act="silu")
         source.swiglu_limit = 0.3
         source.eval()
-        member = SwiGLUMLP(module=source)
-        x = torch.randn(2, 4)
-        gate, up = source.w1(x).float().chunk(2, -1)
-        expected = source.w2(F.silu(gate.clamp(max=0.3)) * up.clamp(-0.3, 0.3))
-        torch.testing.assert_close(member(x), expected)
-        self.assertIs(member.linear_fc1.weight, source.w1.weight)
-        self.assertFalse(member.training)
-        self.assertEqual(len(member.make_transforms()), 4)
+        with self.assertRaisesRegex(TypeError, "source module is missing.*gate_proj.*up_proj.*down_proj"):
+            MLP(module=source)

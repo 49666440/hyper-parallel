@@ -29,6 +29,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components import modules as component_modules
 from hyper_parallel.distributed.expert_parallel import recipes as ep_compute
 from hyper_parallel.distributed.recipe_spec import (
     LOCAL_COMPUTE,
@@ -157,7 +158,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
     def test_promotion_preserves_parameters_and_fixed_representation(self):
         """Feature: Class-owned CP with stable parameter/FSDP boundaries.
         Description: Promote ordinary, split and gated local members to CP2/TP2.
-        Expectation: Weights keep identity and overlap never changes their names.
+        Expectation: Weights keep identity and CP config never changes parameter names.
         """
         from hyper_parallel.components.modules import (
             GroupedQueryAttention, GatedGroupedQueryAttention,
@@ -167,12 +168,13 @@ class TestGQAFamilyContracts(unittest.TestCase):
         for factory, arguments in ((GroupedQueryAttention, {"fuse_qkv": True}),
                                    (GroupedQueryAttention, {"fuse_qkv": False}),
                                    (GatedGroupedQueryAttention, {})):
-            local = factory(module=self._source(factory is GatedGroupedQueryAttention), overlap=True, **arguments)
+            gated = factory is GatedGroupedQueryAttention
+            local = factory(module=self._source(gated), cp_comm_overlap=True, **arguments)
             self.assertNotIn("overlap", inspect.signature(type(local)).parameters)
             self.assertNotIn("ulysses_degree", vars(local))
             self.assertNotIn("attn_groupnorm", vars(local))
             self.assertNotIn("attn_elementwise_gate", vars(local))
-            self.assertTrue(get_family_build_info(local).request.kwargs["overlap"])
+            self.assertTrue(local.config.cp_comm_overlap)
             for attribute in ("tp_degree", "tensor_parallel", "bind_parallel", "parallel_module_spec"):
                 self.assertFalse(hasattr(local, attribute), attribute)
             model = nn.Module()
@@ -184,8 +186,9 @@ class TestGQAFamilyContracts(unittest.TestCase):
             self.assertNotIn("forward", vars(tp_member))
             for name, parameter in tp_member.named_parameters():
                 self.assertIs(parameter, local.get_parameter(name))
+            cp_options = {"cp_comm_overlap": True, "ulysses_cp_size": 1, "kv_cp_size": 2}
             parallel = factory(module=tp_member, context={"cp_size": 2, "tp_size": 2},
-                               overlap=True, ulysses_degree=1, **arguments)
+                               **cp_options, **arguments)
             self.assertEqual(get_family_build_info(parallel).resolved.variant, "cp")
             self.assertEqual(set(dict(local.named_parameters())), set(dict(parallel.named_parameters())))
             for name, parameter in parallel.named_parameters():
@@ -228,8 +231,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
         # CPU contract tests replace the NPU boundary while preserving the production fused selection.
         norm_module = importlib.import_module("hyper_parallel.components.modules.common.rms_norm")
 
-        def norm_kernel(inputs, weight, eps, cast_order):
-            del cast_order
+        def norm_kernel(inputs, weight, eps):
             return torch.nn.functional.rms_norm(inputs, (inputs.shape[-1],), weight, eps)
 
         def attention(module, query, key, value, mask, **kwargs):
@@ -287,7 +289,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
                     result, _ = attention(None, query.transpose(1, 2), key.transpose(1, 2),
                                           value.transpose(1, 2), mask, scaling=0.7)
                     expected = source.o_proj((result * gate.sigmoid() if gated else result).flatten(-2))
-                    with unittest.mock.patch.object(norm_module, "_npu_rms_norm", norm_kernel):
+                    with unittest.mock.patch.object(norm_module, "_rms_norm", norm_kernel):
                         actual = candidate(local, positions, mask)[0]
                         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
                         gradient = torch.randn_like(expected)
@@ -314,12 +316,15 @@ class TestGQAFamilyContracts(unittest.TestCase):
         for factory, arguments in ((GroupedQueryAttention, {"fuse_qkv": True}),
                                    (GroupedQueryAttention, {"fuse_qkv": False}),
                                    (GatedGroupedQueryAttention, {})):
+            cp_options = {"cp_comm_overlap": True}
+            direct_cp_options = {"cp_comm_overlap": True, "ulysses_cp_size": 1, "kv_cp_size": 2}
             with self.subTest(factory=factory.__name__, **arguments):
                 config = SimpleNamespace(hidden_size=16, num_attention_heads=4, num_key_value_heads=2,
                                          qk_norm=True, dtype=torch.float64)
                 with torch.device("meta"):
-                    local = factory(config=config, overlap=True, **arguments)
-                    direct_cp = factory(config=config, context={"cp_size": 2}, overlap=True, **arguments)
+                    local = factory(config=config, **cp_options, **arguments)
+                    direct_cp = factory(config=config, context={"cp_size": 2},
+                                        **direct_cp_options, **arguments)
                 self.assertTrue(all(parameter.is_meta for parameter in direct_cp.parameters()))
                 self.assertEqual(get_family_build_info(direct_cp).resolved.variant, "cp")
                 local.to_empty(device="cpu")
@@ -331,6 +336,10 @@ class TestGQAFamilyContracts(unittest.TestCase):
                 local.o_proj.weight.requires_grad_(False)
                 parameters = dict(local.named_parameters(remove_duplicate=False))
                 values = {name: parameter.detach().clone() for name, parameter in parameters.items()}
+                build_info = get_family_build_info(local)
+                build_info.config_snapshot.ulysses_cp_size = 1
+                build_info.config_snapshot.kv_cp_size = 2
+                build_info.config_snapshot.ring_cp_size = 1
                 config.hidden_size = 100  # Promotion uses the family's captured config, not this mutation.
                 promoted, _ = prepare_model_components(local, {"cp_size": 2})
                 self.assertEqual(get_family_build_info(promoted).resolved.variant, "cp")
@@ -339,7 +348,8 @@ class TestGQAFamilyContracts(unittest.TestCase):
                 for name, parameter in promoted.named_parameters(remove_duplicate=False):
                     self.assertIs(parameter, parameters[name])
                     torch.testing.assert_close(parameter, values[name], atol=0, rtol=0)
-                copied = factory(module=promoted, context={"cp_size": 2}, **arguments)
+                copied = factory(module=promoted, context={"cp_size": 2},
+                                 **direct_cp_options, **arguments)
                 self.assertEqual(copied.make_transforms(), [])
                 self.assertIs(copied.q_norm.weight, copied.k_norm.weight)
                 for invalid in ({"num_key_value_heads": 0}, {"head_dim": 0}, {"qk_norm": "yes"}):
@@ -387,6 +397,76 @@ class TestGQAFamilyContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported parameter layout"):
             validate_parallel_module(module, protocol, local_spec, local_context)
 
+    def test_ulysses_minimal_kv_replication_preserves_attention_gradients(self):
+        """Feature: Replicate only the KV heads needed by equal Ulysses head shards.
+        Description: Mock transport after sequence collection, including MQA and non-power-of-two heads.
+        Expectation: GQA/gated sync/overlap retain head mapping, minimal payloads and summed dK/dV.
+        """
+        # Inspect private transport stages to verify the payload before the collective.
+        # pylint: disable=protected-access
+        def attention(tensors):
+            query, key, value = (tensor.transpose(1, 2) for tensor in tensors)
+            repeats = query.shape[1] // key.shape[1]
+            key, value = (tensor.repeat_interleave(repeats, dim=1) for tensor in (key, value))
+            scores = (query @ key.transpose(-1, -2)) * query.shape[-1] ** -0.5
+            future = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool).triu(1)
+            return (scores.masked_fill(future, float("-inf")).softmax(-1) @ value).transpose(1, 2)
+
+        degree = 4
+        for factory in (component_modules.GroupedQueryAttention, component_modules.GatedGroupedQueryAttention):
+            for overlap in (False, True):
+                for query_heads, kv_heads, sent_kv_heads in ((16, 4, 4), (16, 2, 4), (16, 1, 4), (24, 6, 12)):
+                    with self.subTest(factory=factory.__name__, overlap=overlap, kv_heads=kv_heads):
+                        config = SimpleNamespace(hidden_size=16, num_attention_heads=query_heads,
+                                                 num_key_value_heads=kv_heads, head_dim=4)
+                        module = factory(config=config, context={"cp_size": degree},
+                                         ulysses_cp_size=degree, cp_comm_overlap=overlap)
+                        generator = torch.Generator().manual_seed(951)
+                        inputs = [torch.randn(2, 5, heads, 4, dtype=torch.float64, generator=generator,
+                                              requires_grad=True) for heads in (query_heads, kv_heads, kv_heads)]
+                        reference_inputs = [tensor.detach().clone().requires_grad_() for tensor in inputs]
+                        expected = attention(reference_inputs)
+                        outputs = []
+                        for rank in range(degree):
+                            sent_heads = []
+
+                            def transfer(tensor, destination=rank, record=sent_heads.append):
+                                # Mock the head partition of A2A using an already assembled sequence.
+                                record(tensor.shape[2])
+                                return tensor.chunk(degree, dim=2)[destination]
+
+                            def launch(tensor, transfer_fn=transfer):
+                                output = transfer_fn(tensor)
+                                return SimpleNamespace(wait=lambda: output)
+
+                            transport = SimpleNamespace(sequence_to_head=transfer, launch_sequence_to_head=launch)
+                            mesh = unittest.mock.MagicMock()
+                            mesh.size.return_value = degree
+                            mesh._unflatten.return_value = mesh
+                            with unittest.mock.patch(
+                                "hyper_parallel.components.modules.attention.grouped_query_attention."
+                                "cp_grouped_query_attention.CPContext", return_value=transport,
+                            ):
+                                cp_context = SimpleNamespace(size=degree, mesh=mesh)
+                                module.bind_parallel(SimpleNamespace(cp_context=cp_context))
+                            operands = []
+                            for index, tensor in enumerate(inputs):
+                                output, pending = module._transfer_input(tensor, is_query=index == 0)
+                                operands.append(output if pending is None else pending.wait())
+                            self.assertEqual(sent_heads, [query_heads, sent_kv_heads, sent_kv_heads])
+                            if sent_kv_heads == kv_heads:
+                                self.assertEqual(module.kv_head_repeats, 1)
+                            outputs.append(attention(operands))
+                        actual = torch.cat(outputs, dim=2)
+                        torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+                        target = torch.randn(expected.shape, dtype=expected.dtype, generator=generator)
+                        actual_grads = torch.autograd.grad((actual * target).sum(), inputs)
+                        expected_grads = torch.autograd.grad((expected * target).sum(), reference_inputs)
+                        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+                            torch.testing.assert_close(actual_grad, expected_grad, atol=1e-12, rtol=1e-12)
+        with self.assertRaisesRegex(ValueError, "TP-local Q heads"):
+            component_modules.GroupedQueryAttention(module=self._source(), context={"cp_size": 8}, ulysses_cp_size=8)
+
     def test_hybrid_gathers_start_before_waiting_for_other_branches(self):
         """Feature: Preserve the existing hybrid CP overlap window.
         Description: Record prepare/exchange events for fused and independent projections.
@@ -427,7 +507,8 @@ class TestGQAFamilyContracts(unittest.TestCase):
             with self.subTest(fused=fused):
                 events.clear()
                 member = SimpleNamespace(
-                    overlap=True, fuse_qkv=fused, ulysses_degree=2, all_gather_degree=2,
+                    cp_comm_overlap=True, fuse_qkv=fused, ulysses_cp_size=2, kv_cp_size=2,
+                    ring_cp_size=1,
                     cp_context=SimpleNamespace(size=4),
                     ulysses_context=SimpleNamespace(launch_sequence_to_head=launch),
                     query_context=SimpleNamespace(launch_gather_sequence=gather),
@@ -436,6 +517,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
                     project_value=lambda _hidden: project("v"),
                     split_projection=split_projection, q_norm=None, k_norm=None,
                     normalize_position=lambda tensor, _norm, _positions: project(tensor),
+                    _repeat_kv_heads=lambda tensor: tensor,
                 )
                 member._transfer_input = partial(CPGroupedQueryAttentionModule._transfer_input, member)
                 member._finish_input_transfers = partial(CPGroupedQueryAttentionModule._finish_input_transfers, member)

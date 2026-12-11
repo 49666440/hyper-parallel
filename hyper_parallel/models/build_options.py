@@ -127,14 +127,17 @@ class CompileConfig:
     schedule FSDP parameter gathers and gradient reductions, including wait sinking.
     ``max_in_flight_gb`` follows PyTorch's overlap scheduler naming and binary
     units; here it bounds early all-gather replicas until first use, per phase.
-    ``offload_budget_gb`` and ``offload_prefetch_n_layers`` tune the graph-mode
-    attention activation offload selected by the top-level ``activation_swap``
-    field (they have no eager counterpart).
     ``dvm`` selects torch_npu's DVM Inductor backend for joint-graph mode. It
     requires torch >= 2.10 and ``TORCHINDUCTOR_NPU_BACKEND=dvm`` to be set
     before torch_npu is imported; the graph-mode projection enables the
     ``regional`` Inductor pass.
     Eager FSDP2 module prefetch depths do not configure these graph passes.
+    ``aclgraph_mode`` optionally records NPU joint-graph regions, with static
+    replay guards or coordinated dynamic recapture. It defaults to ``"off"``.
+    ``aclgraph_max_capture_regions`` limits native graph resources by keeping
+    the largest device regions by FX node count; zero means unlimited.
+    ``aclgraph_min_capture_nodes`` leaves smaller complete device regions eager
+    before applying that budget; zero disables the minimum node count.
     """
 
     enabled: bool = False
@@ -150,9 +153,10 @@ class CompileConfig:
     fsdp_allgather_prefetch: bool = True
     fsdp_overlap_grad_reduce: bool = True
     max_in_flight_gb: float = 0.25
-    offload_budget_gb: float = 64.0
-    offload_prefetch_n_layers: int = 1
     dvm: bool = False
+    aclgraph_mode: str = "off"
+    aclgraph_max_capture_regions: int = 0
+    aclgraph_min_capture_nodes: int = 0
 
     def selects_graph_compiler(self) -> bool:
         """Return whether this config selects the graph-compiler trainer path."""
@@ -167,7 +171,7 @@ class CompileConfig:
                 "compile.enabled and compile.use_joint_graph"
             )
         self._validate_max_in_flight_gb()
-        self._validate_offload()
+        self._validate_aclgraph()
         self._validate_mode_and_backend()
         self._validate_options()
         self._validate_dynamo_cache_size_limit()
@@ -212,6 +216,19 @@ class CompileConfig:
         ):
             raise ValueError("compile.dynamo_cache_size_limit must be a positive integer")
 
+    def _validate_aclgraph(self) -> None:
+        """Validate capture selection and its native graph resource budget."""
+        if self.aclgraph_mode not in ("off", "static", "dynamic"):
+            raise ValueError("compile.aclgraph_mode must be 'off', 'static', or 'dynamic'")
+        if self.aclgraph_mode != "off" and not self.selects_graph_compiler():
+            raise ValueError("compile.aclgraph_mode requires enabled=True and use_joint_graph=True")
+        count = self.aclgraph_max_capture_regions
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("compile.aclgraph_max_capture_regions must be a non-negative integer")
+        minimum = self.aclgraph_min_capture_nodes
+        if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 0:
+            raise ValueError("compile.aclgraph_min_capture_nodes must be a non-negative integer")
+
     def _validate_max_in_flight_gb(self) -> None:
         """Validate the GiB bound on speculative FSDP all-gather replicas."""
         value = self.max_in_flight_gb
@@ -222,24 +239,6 @@ class CompileConfig:
             or value < 0
         ):
             raise ValueError("compile.max_in_flight_gb must be a finite non-negative number")
-
-    def _validate_offload(self) -> None:
-        """Validate the graph-mode attention-offload tuning values."""
-        budget = self.offload_budget_gb
-        if (
-            isinstance(budget, bool)
-            or not isinstance(budget, (int, float))
-            or not math.isfinite(budget)
-            or budget < 0
-        ):
-            raise ValueError(
-                "compile.offload_budget_gb must be a finite non-negative number"
-            )
-        prefetch = self.offload_prefetch_n_layers
-        if isinstance(prefetch, bool) or not isinstance(prefetch, int) or prefetch < 0:
-            raise ValueError(
-                "compile.offload_prefetch_n_layers must be a non-negative integer"
-            )
 
 
 @dataclass

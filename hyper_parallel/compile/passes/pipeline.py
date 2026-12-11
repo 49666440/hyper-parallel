@@ -24,12 +24,10 @@ Execution Order:
    are ordinary forward ops when the FSDP collectives are inserted (their
    ``autograd_backward`` tag makes FSDPPass count them as backward
    consumers and re-gather parameters for them). Running AC after FSDP
-   would make recompute read sharded placeholders.
-2b. CPU offload: CpuOffloadPass (``activation_swap`` != none) moves saved
-   attention activations to host memory. It runs before FSDP so reload nodes
-   become ordinary backward consumers for parameter re-gathers. Attention swap
-   is incompatible with activation checkpointing (enforced in ``PassConfig``),
-   so it never runs alongside recompute.
+   would make recompute read sharded placeholders. The same pass also emits
+   the configured ``activation_checkpoint.*.swap`` host-offload chain, so swap
+   regions are decided together with recompute/save and no separate offload
+   pass is needed.
 3. Execution layer:
    - FSDPPass (FSDP)
    - FsdpBucketingPass (opt-in AG/RS fusion; supports FSDP with PP disabled).
@@ -50,9 +48,11 @@ Execution Order:
 6. Backend compilation: InductorPass is TERMINAL (``inductor_mode`` != off).
    It lowers the graph — or its tagged compute regions — to TorchInductor
    kernels; afterwards the FX graph is a wrapper around the compiled callable
-   and no further FX-graph-level pass may run. When PpPass already split the
+   and no further graph-level pass may run. When PpPass already split the
    graph, the pass compiles each per-stage forward/backward subgraph owned by
    the installed schedule instead of the (compute-less) stub.
+7. NPU capture: ACLGraphPass wraps the final scheduled FX regions and keeps
+   host work eager. It requires Inductor compilation and PP to be disabled.
 """
 
 __all__ = ["PassPipeline"]
@@ -62,8 +62,8 @@ from typing import TYPE_CHECKING, Any, List, Optional
 from ..pass_config import PassConfig
 from .activation_checkpoint import ActivationCheckpointPass
 from .base import GraphPass
+from .aclgraph_pass import ACLGraphPass
 from .bucketing.bucketing_pass import FsdpBucketingPass
-from .cpu_offload import CpuOffloadPass
 from .inductor_pass import InductorPass
 from .overlap.schedule import AutoOverlapPass, FsdpOverlapPass
 from .parallel.fsdp_pass import FSDPPass
@@ -98,6 +98,7 @@ class PassPipeline:
 
     def build(self) -> "PassPipeline":
         """Build Pass Pipeline."""
+        self.config.validate()
         # 1. Basic optimization
         self.passes.append(DeadCodeEliminationPass())
         self.passes.append(CanonicalizeGraphPass())
@@ -107,13 +108,6 @@ class PassPipeline:
         # parameter all-gathers / backward re-gathers around them.
         if self.config.ac_mode != "off":
             self.passes.append(ActivationCheckpointPass())
-
-        # 2b. CPU offload: saved attention activations move to host memory.
-        # Runs before FSDP so reload nodes are ordinary backward consumers when
-        # parameter re-gathers are inserted. Attention swap is incompatible with
-        # activation checkpointing, so AC never runs alongside this pass.
-        if self.config.activation_swap != "none":
-            self.passes.append(CpuOffloadPass())
 
         # 3. Execution layer: Parallel dimension partitioning
         if getattr(self.config, "fsdp_enabled", False):
@@ -138,6 +132,10 @@ class PassPipeline:
         # compiled callable and no further FX-graph-level pass may run.
         if self.config.inductor_mode != "off":
             self.passes.append(InductorPass())
+
+        # Capture the final scheduled FX regions; replay bypasses Python nodes.
+        if self.config.aclgraph_mode != "off":
+            self.passes.append(ACLGraphPass())
 
         return self
 

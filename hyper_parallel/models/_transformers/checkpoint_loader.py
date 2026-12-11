@@ -30,7 +30,7 @@ import re
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 
 import torch
 from torch import nn
@@ -43,11 +43,13 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
 )
 from hyper_parallel.components.checkpoint.load_groups import (
     LoadReport,
+    copy_into_target,
     join_fqn,
     local_target_tensor,
 )
 from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
-from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO
+from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO, ChunkInfo
+from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.models.registry import resolve_model_adapter
 
 # PEP 604 unions (``str | Path``, ``int | None``) are valid on this interpreter, but the checker
@@ -175,7 +177,7 @@ class CheckpointManager:
             elif isinstance(value, torch.Tensor):
                 layout = getattr(value, "_sharding_spec", None)
                 if layout is not None:
-                    value = DTensor.from_local_with_layout(value.detach(), layout).full_tensor()
+                    value = self._gather_graph_shard(value, layout, chunk_info)
                 else:
                     value = value.detach()
             if (
@@ -183,10 +185,26 @@ class CheckpointManager:
                 and isinstance(value, torch.Tensor)
                 and tuple(value.shape) != tuple(chunk_info.global_shape)
             ):
+                padding = getattr(chunk_info, "dim0_padding", None)
+                if padding is not None and padding[0] != padding[1]:
+                    n, n_pad = padding
+                    value = value.reshape(-1, n_pad, *value.shape[1:])[:, :n].flatten(0, 1)
                 value = value[tuple(slice(0, size) for size in chunk_info.global_shape)]
             if keep_state_dict:
                 gathered[name] = value.cpu() if isinstance(value, torch.Tensor) else value
         return gathered
+
+    @staticmethod
+    def _gather_graph_shard(value: torch.Tensor, layout: Layout, chunk_info: ChunkInfo | None) -> torch.Tensor:
+        """Gather a graph parameter, using only valid rows of uneven shards."""
+        local = value.detach()
+        shape = None
+        if layout.has_uneven_shard and chunk_info is not None:
+            # Uneven redistribution expects the logical slice, while graph
+            # parameters keep padding in their physical storage.
+            local = local.narrow(0, 0, chunk_info.chunk.sizes[0])
+            shape = chunk_info.global_shape
+        return DTensor.from_local_with_layout(local, layout, shape=shape).full_tensor()
 
     @staticmethod
     def _is_main_process() -> bool:
@@ -438,6 +456,7 @@ def _finalize_model_loading(
     load_report: LoadReport,
     *,
     strict: bool,
+    parameter_initializers: Mapping[str, Callable[[], torch.Tensor]] | None = None,
 ) -> LoadReport:
     """Finalize deferred pretrained loading without replacing distributed parameters."""
     targets = _build_finalize_targets(model)
@@ -445,6 +464,16 @@ def _finalize_model_loading(
     missing_keys = set(load_report.missing_keys)
     unexpected_keys = set(load_report.unexpected_keys)
     loaded_snapshots = _mark_loaded_targets_initialized(targets, loaded_keys)
+
+    initialized = set()
+    for name, factory in (parameter_initializers or {}).items():
+        if name not in targets:
+            raise ValueError(f"Declared initialization target is absent: {name}")
+        if name in missing_keys:
+            copy_into_target(name, factory(), targets[name].tensor)
+            initialized.add(name)
+    _mark_loaded_targets_initialized(targets, initialized)
+    missing_keys.difference_update(initialized)
 
     tied_aliases = _resolve_tied_aliases(model, targets, loaded_keys)
     missing_keys.difference_update(tied_aliases)
@@ -486,7 +515,7 @@ def _finalize_model_loading(
         "Finalized pretrained model state: loaded=%d initialized=%d ignored_missing=%d "
         "ignored_unexpected=%d unresolved_missing=%d unexpected=%d",
         len(finalized_report.loaded_keys),
-        len(initialization_targets),
+        len(initialization_targets) + len(initialized),
         ignored_missing,
         ignored_unexpected,
         len(finalized_report.missing_keys),

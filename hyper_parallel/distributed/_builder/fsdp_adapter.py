@@ -27,7 +27,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -264,17 +264,21 @@ class FSDP2Manager:
             "float16": torch.float16,
             "float32": torch.float32,
         }
-        custom_params = {
-            parameter: {name: dtype_by_name[dtype] for name, dtype in custom_dtypes.items()}
-            for parameter, custom_dtypes in (custom_params or {}).items()
-        }
+        custom_dtype_overrides = {}
+        for parameter, custom_dtypes in (custom_params or {}).items():
+            resolved_dtypes = {}
+            for policy_field, dtype_name in custom_dtypes.items():
+                if dtype_name not in dtype_by_name:
+                    raise ValueError(f"Unsupported mix_precision.custom_params dtype: {dtype_name!r}")
+                resolved_dtypes[policy_field] = dtype_by_name[dtype_name]
+            custom_dtype_overrides[parameter] = resolved_dtypes
         self._mp_policy = fully_shard_utils.MixedPrecisionPolicy(
             param_dtype=dtype_by_name[mix_precision.param_dtype],
             reduce_dtype=dtype_by_name[mix_precision.reduce_dtype],
             output_dtype=dtype_by_name[mix_precision.output_dtype],
             cast_forward_inputs=mix_precision.cast_forward_inputs,
             apply_grad_on_fp32_main_grad=self.fp32_main_params,
-            custom_params=custom_params if custom_params else None,
+            custom_params=custom_dtype_overrides or None,
         )
         return self._mp_policy
 
@@ -578,14 +582,11 @@ class FSDP2Manager:
 
         owner_by_parameter = {}
         for parameter, parameter_fqns in aliases_by_parameter.items():
-            common_wrap_modules = [
-                wrap_module
-                for wrap_module in wrap_modules
-                if all(
-                    parameter_fqn.startswith(f"{wrap_module.fqn}.")
-                    for parameter_fqn in parameter_fqns
-                )
-            ]
+            common_wrap_modules = []
+            for wrap_module in wrap_modules:
+                module_fqn_prefix = f"{wrap_module.fqn}."
+                if all(parameter_fqn.startswith(module_fqn_prefix) for parameter_fqn in parameter_fqns):
+                    common_wrap_modules.append(wrap_module)
             if common_wrap_modules:
                 owner_by_parameter[parameter] = max(
                     common_wrap_modules,
@@ -616,11 +617,11 @@ class FSDP2Manager:
         """Select configured replicate parameters owned by one FSDP module."""
         if replicate_params is None:
             return None
+        ignored_params = ignored_params or set()
         return {
             parameter
-            for parameter, parameter_owner in owner_by_parameter.items()
-            if parameter_owner is owner and parameter in replicate_params
-            and parameter not in (ignored_params or ())
+            for parameter in replicate_params
+            if owner_by_parameter.get(parameter) is owner and parameter not in ignored_params
         }
 
     def _configure_source_layout_gradient_scaling(
@@ -732,6 +733,7 @@ class FSDP2Manager:
         replicate_params,
         dense_fsdp_kwargs: dict[str, Any],
         ignored_params: set[ParameterClass] | None = None,
+        placement_factory: Callable | None = None,
     ) -> int:
         """Apply FSDP to child units and return the gradient-scaled count."""
         gradient_scaled_units = 0
@@ -752,6 +754,10 @@ class FSDP2Manager:
                 fsdp_sublayer_kwargs, _ = self._build_fully_shard_kwargs(
                     self._build_fsdp_actual_mesh(expert=True)
                 )
+            if placement_factory is not None:
+                fsdp_sublayer_kwargs = dict(fsdp_sublayer_kwargs, shard_placement_fn=placement_factory(
+                    wrap_module.module, fsdp_sublayer_kwargs["mesh"].size(-1),
+                ))
             fully_shard(  # pylint: disable=unexpected-keyword-arg
                 wrap_module.module,
                 source_shard_infos=_source_infos_for_fully_shard(managed_source_info),
@@ -773,6 +779,7 @@ class FSDP2Manager:
         replicate_params,
         dense_root_kwargs: dict[str, Any],
         ignored_params: set[ParameterClass] | None = None,
+        placement_factory: Callable | None = None,
     ) -> int:
         """Apply root FSDP and report whether gradient scaling was configured."""
         root_source_info = _build_managed_source_shard_info(
@@ -783,6 +790,10 @@ class FSDP2Manager:
         )
         if self._uses_expert_mesh(root_source_info):
             raise ValueError("Routed expert parameters must belong to a nested experts FSDP unit")
+        if placement_factory is not None:
+            dense_root_kwargs = dict(dense_root_kwargs, shard_placement_fn=placement_factory(
+                model, dense_root_kwargs["mesh"].size(-1),
+            ))
         fully_shard(  # pylint: disable=unexpected-keyword-arg
             model,
             source_shard_infos=_source_infos_for_fully_shard(root_source_info),
@@ -819,6 +830,7 @@ class FSDP2Manager:
         model: ModuleClass,
         source_shard_info: SourceShardInfoByFQN | None = None,
         ignored_params: set[ParameterClass] | None = None,
+        placement_factory: Callable | None = None,
     ) -> ModuleClass:
         """Apply configured child FSDP units, root FSDP, and prefetch links.
 
@@ -827,6 +839,8 @@ class FSDP2Manager:
             source_shard_info: FQN-keyed source-layout metadata returned by
                 ``apply_sharding_plan``. The manager resolves parameter
                 identities before applying nested FSDP units.
+            placement_factory: Optional factory receiving each unit and its shard
+                world size, returning a parameter placement callback.
 
         Returns:
             The model enhanced with the HyperParallel HSDPModule interface.
@@ -857,6 +871,7 @@ class FSDP2Manager:
             replicate_params,
             dense_fsdp_kwargs,
             ignored_params,
+            placement_factory,
         )
         gradient_scaled_units += self._parallelize_root(
             model,
@@ -865,6 +880,7 @@ class FSDP2Manager:
             replicate_params,
             dense_root_kwargs,
             ignored_params,
+            placement_factory,
         )
         self._log_gradient_scaling(gradient_scaled_units)
         ordered_wrap_modules = self._order_wrap_modules(model, wrap_modules)
@@ -901,6 +917,7 @@ def _apply_fsdp2(
     fsdp2_manager: Any,
     source_shard_info: Any,
     ignored_params: set[ParameterClass] | None = None,
+    placement_factory: Callable | None = None,
 ) -> ModuleClass:
     """Apply FSDP2; Torch scheduler hooks remain outside Dynamo by design.
 
@@ -916,6 +933,7 @@ def _apply_fsdp2(
         model,
         source_shard_info=source_shard_info,
         ignored_params=ignored_params,
+        placement_factory=placement_factory,
     )
     logger.info("FSDP2 wrap applied")
     return model

@@ -14,6 +14,7 @@
 # ============================================================================
 """Four-rank Host Engram toy fixture from the design document."""
 
+import json
 import math
 import os
 import shutil
@@ -21,12 +22,13 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 from torch import nn
 
-from hyper_parallel.components.modules.engram import EngramModule
+from hyper_parallel.components.modules.engram import EngramModule, host_state
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
@@ -124,18 +126,10 @@ def _assert_aligned_failures(state, table, rank, device, runtime):
     assert torch.equal(moments["exp_avg"], torch.full_like(moments["exp_avg"], rank + 21))
     assert torch.equal(moments["exp_avg_sq"], torch.full_like(moments["exp_avg_sq"], rank + 31))
 
-    dist.barrier()
-    if rank == 0:
-        sidecar = next((Path(runtime.step_dir) / "engram_host").glob("*.pt"))
-        with sidecar.open("ab") as target:
-            target.write(b"corrupt")
-    dist.barrier()
-    try:
-        state.before_checkpoint_load(runtime)
-    except RuntimeError as exc:
-        assert "checksum mismatch" in str(exc)
-    else:
-        raise AssertionError("Corrupt Host owner sidecar must reject the checkpoint")
+    schema_path = Path(runtime.step_dir) / "engram_host" / "schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert all("sha256" not in entry for entry in schema["files"])
+    state.before_checkpoint_load(runtime)
 
 
 def _run_host_engram(backend, device_type):
@@ -226,8 +220,18 @@ def _run_host_engram(backend, device_type):
 
 
 def test_host_engram_four_rank_gloo():
-    """Verify the complete toy step on CPU/Gloo."""
-    _run_host_engram("gloo", "cpu")
+    """Save and reload owner replicas despite different norm reduction rounding."""
+    dense_norm = host_state.dense_grad_norm_sq_and_refs
+
+    def _dense_norm_with_group_rounding(*args):
+        squared_norm, refs = dense_norm(*args)
+        if dist.get_rank() >= 2:
+            # Model a few ULPs of reduction rounding in the second rank group.
+            squared_norm = squared_norm + 1.0e-5
+        return squared_norm, refs
+
+    with patch.object(host_state, "dense_grad_norm_sq_and_refs", _dense_norm_with_group_rounding):
+        _run_host_engram("gloo", "cpu")
 
 
 def test_host_engram_four_rank_hccl():

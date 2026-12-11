@@ -50,7 +50,7 @@ Distributed ST helpers: `torchrun_case()` via `tests.common.distributed_launcher
 - **Torch-only.** Every module uses native Torch APIs (`torch.distributed`, `torch.Tensor`, autograd)
   directly; do not introduce a framework-dispatch abstraction.
 - **Collectives.** Use `torch.distributed` directly, or the thin wrappers in
-  `hyper_parallel/core/context_parallel/utils.py` and `hyper_parallel/core/dtensor/_utils.py`.
+  `hyper_parallel/core/utils/communication.py` and `hyper_parallel/core/dtensor/_utils.py`.
 - **Never** invent Jenkins build numbers or force-push shared branches in agent workflows.
 - Hard distributed rules (canonical): `.agent/rules/project-overview.md` + `.agent/rules/distributed.md` — do not restate long-form elsewhere; link instead.
 
@@ -87,7 +87,7 @@ Distributed ST helpers: `torchrun_case()` via `tests.common.distributed_launcher
 
 > Full details: `.agent/rules/testing.md`. How-to for new UT: skill `add-unit-test`.
 
-- **Runner:** pytest + `@arg_mark` (`tests/common/mark_utils.py`)
+- **Runner:** pytest; `@arg_mark` (`tests/common/mark_utils.py`) is **ST only** — do not use it in UT
 - **Authoring:** prefer `unittest.TestCase` where existing UT does (pytest still runs them)
 - UT: `tests/ut/` — no distributed setup
 - ST: `torchrun_case` / `parallel_case` (multi-card) — **launchers must not import** `torch` / `hyper_parallel` (see testing.md § ST launcher import rule)
@@ -147,7 +147,12 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 | **sapp-parallel-strategy** | Layout for a job on Ascend dies, every valid layout priced by ND: the pick, the next two, why | `$sapp-parallel-strategy` (Codex), `/sapp-parallel-strategy` |
 | **add-unit-test** | How-to for `tests/ut` (procedures) | when adding UT / coverage |
 | **hf-model-integration** | Integrate HF-native or HF-component custom models through model-owned adapters | model onboarding / functional bring-up |
-| **hf-model-precision-validation** | Validate module parity and distributed numerical self-consistency | model numerical acceptance / diagnosis |
+| **hf-model-precision-validation** | Validate model precision; diagnose general Trainer baseline, data, loss/gradients, EP and performance | numerical acceptance / Trainer diagnosis |
+
+For general Trainer startup, packing, loss/gradient, EP, checkpoint or performance diagnosis,
+read [hf-model-precision-validation](.agent/skills/hf-model-precision-validation/SKILL.md)
+and follow its Trainer diagnosis entry, which requires `docs/trainer_monitor_diagnostics.md`.
+This routing does not apply to RL-owned diagnostics.
 
 ### Commands
 

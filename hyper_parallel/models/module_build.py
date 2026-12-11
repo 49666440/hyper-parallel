@@ -181,7 +181,8 @@ def _prepare_family_member(
         validate_family_context(source, context)
         return source, info
     context = _context_from_mesh(None, context)
-    member = resolve_family(info.request, context=context)
+    member = resolve_family(info.request, context=context, config=info.config_snapshot,
+                            module=None if info.origin == "direct" else source)
     previous = info.resolved
     axis = member.family.parallel_axis
     same_topology = axis is None or member.axis_sizes[axis] == previous.axis_sizes[axis]
@@ -324,18 +325,32 @@ def _validate_low_precision_targets(
     model: nn.Module, plan: ModuleReplacementPlan, context: Mapping[str, Any],
 ) -> None:
     """Validate a policy after direct members and model-owned defaults are known."""
-    if context.get("low_precision") is None:
+    low_precision = context.get("low_precision")
+    if low_precision is None:
         return
     if context.get("legacy_low_precision_targets"):
         return
-    if context.get("module_replacement_requests") is None and context.get("module_replacements"):
+    requests = context.get("module_replacement_requests")
+    if requests is None:
+        if context.get("module_replacements"):
+            return
+    elif requests:
+        return
+    family = collect_family_modules(model)
+    if not family:
         return
     if any(boundary.info.resolved.selectors.get("precision", "inherit") != "inherit"
-           for boundary in collect_family_modules(model)):
+           for boundary in family):
         return
+    direct_formats = (low_precision.active_direct_formats()
+                      if hasattr(low_precision, "active_direct_formats") else frozenset())
     for target in plan.targets:
         request = target.spec.request
-        if request is not None and (request.kwargs.get("precision", "inherit") != "inherit"
-                                    or request.kwargs.get("use_mxfp8") is True):
+        if request is None:
+            continue
+        if direct_formats & frozenset(getattr(request.target, "low_precision_formats", ())):
+            return
+        if (request.kwargs.get("precision", "inherit") != "inherit"
+                or request.kwargs.get("use_mxfp8") is True):
             return
     raise ValueError("low_precision is enabled but no low-precision family or module replacement is configured")

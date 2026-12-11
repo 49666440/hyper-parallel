@@ -9,7 +9,7 @@ Python or declaratively replace existing model modules through Trainer YAML.
 | --- | --- |
 | Attention | `GroupedQueryAttention`, `GatedGroupedQueryAttention`, `MultiLatentAttention`, `GatedMultiLatentAttention`, `DeepseekSparseAttention` |
 | Linear attention | `KimiDeltaAttention`, `GatedDeltaNet` |
-| MoE and MLP | `GroupedExperts`, `SharedExpert`, `SwiGLUMLP` |
+| MoE and MLP | `GroupedExperts`, `SharedExpert`, `MLP` |
 | Normalization | `RMSNorm`, `OffsetRMSNorm` |
 | Residual | `AttentionResidual` |
 | MHC | `MhcPreModule`, `MhcPostModule` |
@@ -32,8 +32,8 @@ The public [GroupedExperts family](moe/grouped_experts/README.md) selects local 
 See [Module Family](README.module_family.md) for legacy MXFP8 examples, rule semantics, and extension guidance.
 
 For attention replacement parameters, topology settings and framework-injected arguments, see
-[Attention YAML configuration](attention/readme.md). The
-[DeepSeek Sparse Attention guide](attention/deepseek_sparse_attention/readme.md) explains native `config=`
+[Attention YAML configuration](attention/README.MD). The
+[DeepSeek Sparse Attention guide](attention/deepseek_sparse_attention/README.md) explains native `config=`
 construction, source-module replacement, and CP / TP support.
 
 ## Attention families
@@ -42,11 +42,11 @@ Choose an attention family for the model's mathematical variant:
 
 | Family | Features and guide |
 | --- | --- |
-| [GroupedQueryAttention](attention/grouped_query_attention/README.md) | GQA with fused or separate QKV; Ulysses, KV AllGather and hybrid CP with input overlap |
+| [GroupedQueryAttention](attention/grouped_query_attention/README.md) | GQA with fused or separate QKV; Ulysses, KV AllGather and hybrid CP, plus Ring attention |
 | [GatedGroupedQueryAttention](attention/gated_grouped_query_attention/README.md) | Qwen3.5 full attention with RoPE and a sigmoid output gate |
 | [MultiLatentAttention](attention/multi_latent_attention/README.md) | MLA with expanded or latent KV communication and supported forward/backward overlap |
 | [GatedMultiLatentAttention](attention/gated_multi_latent_attention/README.md) | NoPE MLA with an independent output gate and gate-aware CP scheduling |
-| [DeepseekSparseAttention](attention/deepseek_sparse_attention/readme.md) | DeepSeek-V3.2 sparse attention, native construction and KV-AllGather CP |
+| [DeepseekSparseAttention](attention/deepseek_sparse_attention/README.md) | DeepSeek-V3.2 sparse attention, native construction and KV-AllGather CP |
 
 KDA/GDN use the [linear-attention module families](../../../docs/guide/linear_attention_module_families.md)
 and [TND CP guide](../../../docs/guide/linear_attention_tnd_cp.md). Their Ascend C backend uses
@@ -70,9 +70,9 @@ and document boundaries required by the selected attention family. Full training
 ## Install custom operators
 
 Some modules depend on the training operators from [Omni Ops](https://gitee.com/omniai/omni-ops). Ensure that CANN,
-PyTorch and `torch_npu` are compatible before building the operators. MHC functions default to the CANN
-ops-transformer operators instead (see `hyper_parallel/components/functional/README.md`); Omni Ops remains the
-deprecated `backend="omni"` fallback for them and the operator source for other Omni-only paths.
+PyTorch and `torch_npu` are compatible before building the operators. mHC Post and Sinkhorn use
+[OpSelect](../../../docs/guide/op_select.md); the pre operator retains its CANN default and deprecated
+`backend="omni"` option. See the [functional contracts](../functional/README.md#mhc-functions) for configuration.
 
 ```bash
 git clone https://gitee.com/omniai/omni-ops.git

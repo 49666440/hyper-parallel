@@ -21,7 +21,9 @@ from typing import Any, Dict, Iterator, Optional
 
 import torch
 
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching import calculate_num_micro_batches
+from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
 from hyper_parallel.data.text import build_chat_template
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.logging import create_logger
@@ -54,6 +56,7 @@ class TextTrainer:
         self.base.config = config
 
         self.base._setup()
+        timers = get_timers()
         memory_profiler.reset(
             self.base.config.memory,
             global_rank=self.base.global_rank,
@@ -64,6 +67,7 @@ class TextTrainer:
         self.base._build_loss()
 
         # datasets
+        timers("data_build").start()
         self._build_model_assets()
         self._build_data_transform()
         self.base._build_dataset()
@@ -76,6 +80,7 @@ class TextTrainer:
         self._build_get_batch()
         self.base.attach_model_integration_data_pipeline()
         self.base._compute_train_iters()
+        timers("data_build").stop()
 
         self.base._build_optimizer()
         self.base.model_integration.attach_optimizer(self.base.optimizer)
@@ -90,7 +95,10 @@ class TextTrainer:
 
         if config.dataset is None:
             raise ValueError("dataset must define a build target")
-
+        template_logging = (
+            config.monitor.enabled
+            and config.monitor.datasets.log_first_rendered_template
+        )
         assets_config = config.dataset.model_assets
         tokenizer_target = assets_config.tokenizer
 
@@ -114,10 +122,10 @@ class TextTrainer:
                     assets_config.chat_template,
                     self.base.tokenizer,
                     chat_template_kwargs=assets_config.chat_template_kwargs,
-                    log_first_rendered_template=config.debug.log_first_rendered_template,
+                    log_first_rendered_template=template_logging,
                 )
             else:
-                if assets_config.chat_template_kwargs or config.debug.log_first_rendered_template:
+                if assets_config.chat_template_kwargs or template_logging:
                     raise ValueError(
                         "dataset.model_assets chat-template options require chat_template='tokenizer'"
                     )
@@ -171,6 +179,9 @@ class TextTrainer:
             max_seq_len=max_seq_len,
         )
 
+        if dataloader_config.load_balance is not None and isinstance(self.base.collate_fn, TextPackingCollator):
+            self.base.collate_fn.independent_rows = True
+
     def _build_get_batch(self) -> None:
         """Build the DataLoader-to-LLM batch runtime."""
         config = self.base.config
@@ -186,6 +197,9 @@ class TextTrainer:
             data_config=getattr(config.dataset, "data_config", {}),
             pp_shared_data=bool(getattr(config.dataloader, "pp_shared_data", False)),
         )
+        monitor = getattr(self.base, "monitor", None)
+        if monitor is not None and monitor.enabled and hasattr(get_batch, "statistics_callback"):
+            get_batch.statistics_callback = monitor.record_component
         self.base.get_batch = get_batch
 
     @property
@@ -303,21 +317,27 @@ class TextTrainer:
         synchronize()
 
         metrics = StepMetricAccumulator(
-            defer=getattr(self.base.config.training, "defer_microbatch_metrics", False),
+            defer=getattr(getattr(self.base.config, "training", None), "defer_microbatch_metrics", False),
         )
 
-        for micro_step in range(num_micro_steps):
-            self.base.model_reshard(micro_step, num_micro_steps)
-            self.base.configure_fsdp_gradient_sync(
-                micro_step,
-                num_micro_steps,
-            )
-            self.base.begin_fsdp_runtime_diagnostics(micro_step)
-            loss, loss_dict = self.forward_backward_step(
-                data_iterator,
-            )
+        if getattr(self.base.model, "_hp_pipeline_partition", None) is not None:
+            batches = (self.base.get_batch(data_iterator) for _ in range(num_micro_steps))
+            total_loss, total_loss_dict = self.base.pipeline_forward_backward(batches, num_micro_steps)
+            metrics.total_loss = total_loss
+            metrics.total_named.update(total_loss_dict)
+        else:
+            for micro_step in range(num_micro_steps):
+                self.base.model_reshard(micro_step, num_micro_steps)
+                self.base.configure_fsdp_gradient_sync(
+                    micro_step,
+                    num_micro_steps,
+                )
+                self.base.begin_fsdp_runtime_diagnostics(micro_step)
+                loss, loss_dict = self.forward_backward_step(
+                    data_iterator,
+                )
 
-            metrics.add(loss, loss_dict)
+                metrics.add(loss, loss_dict)
 
         total_loss, total_loss_dict, grad_norm = self.base.finish_optimizer_step(metrics)
 
@@ -423,9 +443,11 @@ class TextTrainer:
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
                 self.base.abort_profilers()
+                if getattr(self.base, "monitor", None) is not None:
+                    self.base.monitor.close()
             raise
 
-        if balanced_loader:
+        if isinstance(getattr(train_dataloader, "source_dataloader", train_dataloader), DistributedDataLoader):
             try:
                 train_dataloader.wait_for_prefetch()
             finally:

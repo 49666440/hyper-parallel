@@ -34,8 +34,10 @@ tracer tests validate; only the compiler wiring is asserted here.
 """
 
 import os
+import random
 from types import SimpleNamespace
 import unittest
+import weakref
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -74,6 +76,78 @@ def _fixed_batch():
 
 class TestGraphCompilerForwardBackward(unittest.TestCase):
     """``compile`` / lazy ``forward_backward`` without distributed."""
+
+    def test_compile_preserves_python_rng_on_success_and_failure(self) -> None:
+        """Feature: Recompilation preserves the checkpoint random stream.
+
+        Description: A graph pass consumes Python randomness, optionally failing.
+        Expectation: Compilation restores the exact RNG state on either path.
+        """
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                model = _make_model()
+                x, y = _fixed_batch()
+                compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+
+                def _pass_run(graph, *, should_fail: bool = fail, **_kwargs):
+                    """Consume compiler-only randomness before returning or failing."""
+                    random.random()
+                    if should_fail:
+                        raise RuntimeError("pass failed")
+                    return graph
+
+                state = random.getstate()
+                with patch("hyper_parallel.compile.compiler.PassPipeline.run", side_effect=_pass_run):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "pass failed"):
+                            compiler.compile(x=x, y=y)
+                    else:
+                        compiler.compile(x=x, y=y)
+                self.assertEqual(random.getstate(), state)
+
+    def test_failed_restore_hook_prevents_first_and_subsequent_graph_execution(self) -> None:
+        """Feature: Fail closed on post-compile restore errors.
+
+        Description: A registered restore hook raises after the graph passes finish.
+        Expectation: Neither the first nor subsequent calls execute the compiled graph.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+        restore = MagicMock(side_effect=RuntimeError("optimizer load failed"))
+        compiler.add_post_compile_hook(restore)
+        with patch.object(compiler, "_run_graph") as run:
+            with self.assertRaisesRegex(RuntimeError, "optimizer load failed"):
+                compiler.forward_backward(x=x, y=y)
+            with self.assertRaisesRegex(RuntimeError, "post-compile initialization failed"):
+                compiler.forward_backward(x=x, y=y)
+            with self.assertRaisesRegex(RuntimeError, "post-compile initialization failed"):
+                compiler.add_post_compile_hook(MagicMock())
+        restore.assert_called_once()
+        run.assert_not_called()
+
+    def test_restore_hook_precedes_first_graph_execution(self) -> None:
+        """Feature: Restore before the first graph execution.
+
+        Description: Register a restore hook and execute two forward/backward calls.
+        Expectation: The hook runs once with final layouts and no accumulated gradients.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+        calls = []
+
+        def restore() -> None:
+            """Check the restore boundary before the first actual backward."""
+            self.assertTrue(compiler.is_compiled)
+            self.assertTrue(all(parameter.grad is None for parameter in model.parameters()))
+            calls.append("restore")
+
+        compiler.add_post_compile_hook(restore)
+        compiler.forward_backward(x=x, y=y)
+        compiler.forward_backward(x=x, y=y)
+        self.assertEqual(calls, ["restore"])
+        self.assertTrue(all(parameter.grad is not None for parameter in model.parameters()))
 
     def test_unit_bindings_reach_passes_with_tied_expert(self) -> None:
         """Claim nested experts before the root and keep every alias on EDP."""
@@ -563,6 +637,32 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
                     torch.testing.assert_close(
                         parameter.grad, gradient, rtol=1e-5, atol=1e-6
                     )
+
+    def test_accumulation_releases_each_graph_output_after_copy(self):
+        """Release each output before allocating the next parameter's gradient."""
+        model = _make_model()
+        compiler = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_enabled=False), device=torch.device("cpu"))
+        x, y = _fixed_batch()
+        compiler.compile(x=x, y=y)
+        weight_grad = torch.arange(16, dtype=model.weight.dtype).reshape(4, 4).T
+        expected = weight_grad.clone()
+        original = weakref.ref(weight_grad)
+        graph_outputs = [weight_grad, torch.ones_like(model.bias)]
+        del weight_grad
+        empty_like = torch.empty_like
+
+        def check_previous_output(parameter, **kwargs):
+            if parameter is model.bias:
+                self.assertIsNone(original(), f"expected the weight gradient output to be released, got {original()}")
+            return empty_like(parameter, **kwargs)
+
+        with patch.object(torch, "empty_like", side_effect=check_previous_output):
+            compiler._accumulate_grads(graph_outputs)
+
+        self.assertEqual(graph_outputs, [], f"expected consumed graph outputs, got {graph_outputs}")
+        self.assertEqual(model.weight.grad.stride(), model.weight.stride())
+        torch.testing.assert_close(model.weight.grad, expected, rtol=0, atol=0)
+        torch.testing.assert_close(model.bias.grad, torch.ones_like(model.bias), rtol=0, atol=0)
 
     def test_grad_count_mismatch_raises(self):
         """Test the compiler refuses to assign on a trainable-count mismatch.

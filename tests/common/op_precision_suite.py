@@ -21,10 +21,17 @@ import torch
 
 from hyper_parallel.components.ops.catalog import builtin_registry
 from tests.common.op_precision import PrecisionCase
-from tests.common.op_precision_cases import attention_cases, expert_cases, linear_attention_cases, pointwise_cases
+from tests.common.op_precision_basic import pointwise_cases
+from tests.common.op_precision_experts import expert_cases
+from tests.common.op_precision_sequence import attention_cases, linear_attention_cases
 from tests.common.op_precision_dsa import dsa_cases
+from tests.common.op_precision_pooled import pooled_cases
 
 FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
+    "pooled_indexer": pooled_cases,
+    "block_sparse_attention": pooled_cases,
+    "block_sparse_mla": pooled_cases,
+    "pooled_indexer_kl": pooled_cases,
     "rms_norm": pointwise_cases,
     "swiglu": pointwise_cases,
     "rope": pointwise_cases,
@@ -33,8 +40,8 @@ FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
     "grouped_matmul": expert_cases,
     "grouped_swiglu": expert_cases,
     "moe_router": expert_cases,
-    "moe_token_reorder": expert_cases,
-    "mome": expert_cases,
+    "moe_token_permute": expert_cases,
+    "moe_token_unpermute": expert_cases,
     "attention": attention_cases,
     "causal_conv1d": linear_attention_cases,
     "gdn": linear_attention_cases,
@@ -53,10 +60,14 @@ def backend_precision_dtypes(family: str, backend: str) -> tuple[torch.dtype, ..
     The built-in Torch NPU pointwise, attention and grouped kernels cover all
     three training dtypes. CUDA grouped_mm only accepts BF16.
     """
+    if family in ("pooled_indexer", "block_sparse_attention",
+                  "block_sparse_mla", "pooled_indexer_kl"):
+        return (torch.float16, torch.bfloat16) if backend == "cann" else (
+            torch.float32, torch.float16, torch.bfloat16)
     if backend == "torch_grouped_mm":
         return (torch.bfloat16,)
     if family in ("rms_norm", "swiglu", "rope", "attention", "grouped_matmul",
-                  "grouped_swiglu", "moe_token_reorder"):
+                  "grouped_swiglu", "moe_token_permute", "moe_token_unpermute"):
         return (torch.float32, torch.float16, torch.bfloat16)
     if family == "sinkhorn":
         return (torch.float32,)

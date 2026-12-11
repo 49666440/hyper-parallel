@@ -17,7 +17,6 @@
 Following design doc 01_hf_compatibility_layer.md §6.
 Stub — provides from_pretrained/from_config as entry points.
 """
-# pylint: disable=forbidden-backend-import
 
 import importlib
 import logging
@@ -39,7 +38,9 @@ from hyper_parallel.models._transformers.model_builder import (
     apply_model_infrastructure,
     instantiate_infrastructure,
 )
-from hyper_parallel.models._transformers.config_resolver import get_hf_config, get_is_hf_model
+from hyper_parallel.models._transformers.config_resolver import (
+    get_hf_config, get_hf_generation_config, get_is_hf_model,
+)
 from hyper_parallel.models.module_build import (
     attach_build_context, build_module_context, construct_family_model, resolve_effective_model_spec,
 )
@@ -77,13 +78,23 @@ _CONFIG_ONLY_KWARGS = {
     "use_auth_token",
 }
 
+_REMOVED_ACTIVATION_OPTIONS = {
+    "activation_checkpoint_selection",
+    "activation_swap",
+    "allow_cache_entry_mutation",
+    "swap_inputs",
+}
 
-def _reject_removed_activation_swap(kwargs: dict[str, Any]) -> None:
-    """Reject the removed standalone activation-swap build option."""
-    if "activation_swap" in kwargs:
+
+def _reject_removed_activation_options(kwargs: dict[str, Any]) -> None:
+    """Reject legacy activation options before they reach model constructors."""
+    removed_options = sorted(set(kwargs) & _REMOVED_ACTIVATION_OPTIONS)
+    if removed_options:
+        option_names = ", ".join(removed_options)
+        auxiliary_verb = "has" if len(removed_options) == 1 else "have"
         raise ValueError(
-            "activation_swap has been removed; configure swap through "
-            "activation_checkpoint.full.exclude_region.swap or activation_checkpoint.selective.swap"
+            f"{option_names} {auxiliary_verb} been removed; "
+            "use the structured activation_checkpoint configuration"
         )
 
 
@@ -275,7 +286,7 @@ class _BaseHyperAutoModelClass:
         ④ get_is_hf_model → custom/HF path
         ⑤ _build_model → meta + shard + load
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
         _validate_weight_check_options(verify_hf_weights, load_base_model)
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
@@ -359,16 +370,13 @@ class _BaseHyperAutoModelClass:
             compile_config: Optional compilation settings.
             freeze_config: Optional parameter-freezing rules.
             activation_checkpoint: Activation checkpointing policy.
-            swap_inputs: Enable input swapping.
-            allow_cache_entry_mutation: Permit cache-entry mutation during replay.
-            activation_swap: Activation swapping policy.
             model_init_dtype: Random initialization dtype before mixed precision.
             **kwargs: Additional model or infrastructure construction arguments.
 
         Returns:
             Materialized model with the requested infrastructure applied.
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
         mesh = distributed_setup.mesh_context
@@ -435,7 +443,7 @@ class _BaseHyperAutoModelClass:
         Step 3-12: apply_model_infrastructure (PEFT, QAT, ShardingPlan,
         activation checkpoint, FSDP2, load, layer compile)
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
         # Step 1: Determine meta device (inline world-size probe: auto_models
         # must not import the trainer runtime).
         world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
@@ -443,6 +451,7 @@ class _BaseHyperAutoModelClass:
             hf_config, kwargs.get("quantization_config"), load_base_model=load_base_model,
         )
         defer_hf_load = load_base_model and not quantized_init
+        generation_config = kwargs.pop("generation_config", None) if defer_hf_load else None
         is_meta_device = (
             world_size > 1 or not is_hf_model or defer_hf_load
         ) and not quantized_init
@@ -473,6 +482,15 @@ class _BaseHyperAutoModelClass:
                     torch_dtype, is_hf_model, *model_args, **init_kwargs,
                 )
                 attach_build_context(model, module_context)
+
+        if defer_hf_load and getattr(model, "generation_config", None) is not None:
+            generation_kwargs = dict(kwargs)
+            generation_kwargs.setdefault("_commit_hash", getattr(hf_config, "_commit_hash", None))
+            generation_config = get_hf_generation_config(
+                pretrained_model_name_or_path, generation_config, **generation_kwargs,
+            )
+            if generation_config is not None:
+                model.generation_config = generation_config
 
         # Step 3-12: Apply infrastructure
         model = apply_model_infrastructure(
@@ -561,9 +579,7 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         peft_config: Optional[Any] = None,
         torch_dtype: Union[str, torch.dtype] = "bfloat16",
         attn_implementation: str = "sdpa",
-        activation_checkpoint: Optional[str] = None,
-        swap_inputs: bool = False,
-        activation_swap: str = "none",
+        activation_checkpoint: Optional[Any] = None,
         compile_config: Optional[Union[CompileConfig, dict]] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
         validate_placement: bool = False,
@@ -573,6 +589,7 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         **kwargs: Any,
     ) -> torch.nn.Module:
         """Resolve a provider and run the common DiT construction pipeline."""
+        _reject_removed_activation_options(kwargs)
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
@@ -622,8 +639,6 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
             validate_placement=validate_placement,
             distributed_setup=distributed_setup,
             activation_checkpoint=activation_checkpoint,
-            swap_inputs=swap_inputs,
-            activation_swap=activation_swap,
             model_init_dtype=model_init_dtype,
         )
         model.train()
@@ -639,14 +654,13 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         distributed_setup: Optional[DistributedSetup] = None,
         peft_config: Optional[Any] = None,
         compile_config: Optional[Union[CompileConfig, dict]] = None,
-        activation_checkpoint: Optional[str] = None,
-        swap_inputs: bool = False,
-        activation_swap: str = "none",
+        activation_checkpoint: Optional[Any] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
         validate_placement: bool = False,
         **kwargs: Any,
     ) -> torch.nn.Module:
         """Build a DiT model from a provider-owned config."""
+        _reject_removed_activation_options(kwargs)
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
@@ -684,8 +698,6 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
             validate_placement=validate_placement,
             distributed_setup=distributed_setup,
             activation_checkpoint=activation_checkpoint,
-            swap_inputs=swap_inputs,
-            activation_swap=activation_swap,
             model_init_dtype=model_init_dtype,
         )
         model.train()

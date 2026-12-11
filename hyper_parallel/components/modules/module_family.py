@@ -12,31 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Shared construction of concrete family members for direct and source models."""
+"""Construction-time module-family registry, allowlisted selection, and member builder."""
 
 from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from importlib import import_module
+from math import isfinite
 from types import MappingProxyType
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from torch import nn
-
-from hyper_parallel.components.modules.family import (
-    ModuleFamily,
-    SelectorSpec,
-    VariantRule,
-    _FAMILIES,
-    _validate_deferred_arguments,
-    _select_variant,
-    get_family_selector_specs,
-    get_module_family,
-    register_module_family,
-    resolve_module_family_target,
-)
+if TYPE_CHECKING:
+    from torch import nn
 
 
 __all__ = [
@@ -44,8 +34,306 @@ __all__ = [
     "FamilyBuildInfo", "FamilyBoundary", "register_module_family", "get_module_family",
     "get_family_selector_specs", "resolve_module_family_target", "resolve_family", "build_family",
     "get_family_build_info", "collect_family_modules", "validate_family_context",
-    "FamilyShardingContext",
+    "FamilyShardingContext", "normalize_family_selectors",
 ]
+
+
+@dataclass(frozen=True)
+class SelectorSpec:
+    """Exact scalar type and baseline default for one selection parameter."""
+
+    value_type: type
+    default: Any
+    aliases: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VariantRule:
+    """A complete named selector combination and its declared variant name."""
+
+    when: Mapping[str, Any]
+    variant: str
+
+
+@dataclass(frozen=True)
+class ModuleFamily:
+    """One baseline and explicitly allowed construction-time alternatives."""
+
+    name: str
+    baseline: Callable
+    variants: Mapping[str, str]
+    selector_specs: Mapping[str, SelectorSpec] = field(default_factory=dict)
+    variant_rules: tuple[VariantRule, ...] = ()
+    default_variant: str | None = None
+    parallel_axis: str | None = None
+    sharding: Callable | None = None
+    validate: Callable | None = None
+    # Optional declaration for members whose math has no distributed protocol methods.
+    parallel_spec: Callable | None = None
+    # Additional topology flags derived from axis sizes, never user-provided selectors.
+    topology_axes: tuple[str, ...] = ()
+    # Model semantics may derive selectors without exposing extra factory arguments.
+    derive_selectors: Callable | None = None
+
+
+# Keep the baseline in the value so its identity cannot be reused while registered.
+_FAMILIES: dict[int, ModuleFamily] = {}
+_SELECTOR_TYPES = (bool, int, float, str)
+_RESERVED_SELECTORS = frozenset({"_target_", "target_path", "module", "module_fqn", "context", "mesh"})
+
+
+def _validate_selector_value(family: ModuleFamily, name: str, value: Any) -> None:
+    """Validate exact types; non-finite floats cannot define stable rules."""
+    expected = family.selector_specs[name].value_type
+    actual_type = type(value)
+    if actual_type is not expected:  # bool must not also match int.
+        raise TypeError(
+            f"ModuleFamily {family.name}: selector {name!r} must be {expected.__name__}, "
+            f"got {type(value).__name__}: {value!r}"
+        )
+    if expected is float and not isfinite(value):
+        raise ValueError(f"ModuleFamily {family.name}: selector {name!r} must be finite")
+
+
+def _validate_selector_specs(family: ModuleFamily) -> dict[str, Any]:
+    """Validate scalar declarations and return the baseline selector values."""
+    defaults = {}
+    names = set(family.selector_specs)
+    reserved = _RESERVED_SELECTORS | set(family.topology_axes)
+    for name, spec in family.selector_specs.items():
+        if not isinstance(name, str) or not name.isidentifier() or name in reserved:
+            raise ValueError(f"ModuleFamily {family.name}: invalid selector name {name!r}")
+        if not isinstance(spec, SelectorSpec) or spec.value_type not in _SELECTOR_TYPES:
+            raise TypeError(f"ModuleFamily {family.name}: {name!r} requires a scalar SelectorSpec")
+        _validate_selector_value(family, name, spec.default)
+        for alias in spec.aliases:
+            if (not isinstance(alias, str) or not alias.isidentifier()
+                    or alias in names or alias in reserved):
+                raise ValueError(f"ModuleFamily {family.name}: invalid selector alias {alias!r}")
+            names.add(alias)
+        defaults[name] = spec.default
+    return defaults
+
+
+def _validate_variant_paths(family: ModuleFamily) -> None:
+    """Check lazy import declarations without loading device implementations."""
+    for name, path in family.variants.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"ModuleFamily {family.name}: variant names must be non-empty strings")
+        if not isinstance(path, str) or "." not in path:
+            raise ValueError(f"ModuleFamily {family.name}: invalid variant import path {path!r}")
+        if not all(part.isidentifier() for part in path.split(".")):
+            raise ValueError(f"ModuleFamily {family.name}: invalid variant import path {path!r}")
+
+
+def _validate_topology_axes(family: ModuleFamily) -> None:
+    """Keep derived axis conditions distinct from public selection options."""
+    if (not isinstance(family.topology_axes, tuple)
+            or len(set(family.topology_axes)) != len(family.topology_axes)
+            or any(axis not in ("tp", "cp", "ep", "pp") for axis in family.topology_axes)):
+        raise ValueError("topology_axes must contain unique parallel axis names")
+    if family.topology_axes and family.default_variant is None:
+        raise ValueError("topology_axes requires a concrete default_variant")
+
+
+def _validate_rule_values(family: ModuleFamily, when: Mapping[str, Any]) -> None:
+    """Require booleans for topology and exact scalar types for public options."""
+    derived = set(family.topology_axes)
+    if family.default_variant is not None:
+        derived.add("parallel")
+    for name, value in when.items():
+        if name in derived:
+            if not isinstance(value, bool):
+                raise TypeError("derived topology conditions must be bool")
+        else:
+            _validate_selector_value(family, name, value)
+
+
+def _validate_family_rules(family: ModuleFamily) -> None:
+    """Check complete, unique whitelist entries before registration."""
+    _validate_topology_axes(family)
+    defaults = _validate_selector_specs(family)
+    defaults.update({axis: False for axis in family.topology_axes})
+    _validate_variant_paths(family)
+    if family.parallel_axis not in (None, "cp", "ep"):
+        raise ValueError("parallel_axis must be cp, ep or None")
+    if family.default_variant is not None:
+        if family.default_variant not in family.variants:
+            raise ValueError("default_variant must name a declared concrete variant")
+        if "parallel" in family.selector_specs:
+            raise ValueError("parallel is derived from context, not a public selector")
+        defaults = {**defaults, "parallel": False}
+    conditions = [defaults]  # The default combination is an explicit baseline allowance.
+    for rule in family.variant_rules:
+        if not isinstance(rule, VariantRule) or not isinstance(rule.when, Mapping):
+            raise TypeError(f"ModuleFamily {family.name}: expected VariantRule with a mapping condition")
+        if set(rule.when) != set(defaults):
+            raise ValueError(f"ModuleFamily {family.name}: each rule must contain exactly {sorted(defaults)}")
+        _validate_rule_values(family, rule.when)
+        if rule.variant not in family.variants:
+            raise ValueError(f"ModuleFamily {family.name}: undeclared variant {rule.variant!r}")
+        condition = dict(rule.when)
+        if condition in conditions:
+            raise ValueError(f"ModuleFamily {family.name}: duplicate or baseline-default rule {condition!r}")
+        conditions.append(condition)
+
+
+def register_module_family(family: ModuleFamily) -> None:
+    """Register a checked snapshot for an exact baseline callable.
+
+    Args:
+        family: Scalar selector schema, complete rules and lazy variant paths.
+    """
+    if not isinstance(family.name, str) or not family.name.strip():
+        raise ValueError("ModuleFamily name must be a non-empty string")
+    if not callable(family.baseline):
+        raise TypeError(f"ModuleFamily {family.name}: baseline must be callable")
+    if id(family.baseline) in _FAMILIES:
+        raise ValueError(f"Module family already registered: {family.name}")
+    _validate_family_rules(family)
+    if family.parallel_spec is not None and not callable(family.parallel_spec):
+        raise TypeError("ModuleFamily parallel_spec must be callable")
+    if family.derive_selectors is not None and not callable(family.derive_selectors):
+        raise TypeError("ModuleFamily derive_selectors must be callable")
+    snapshot = replace(
+        family,
+        variants=MappingProxyType(dict(family.variants)),
+        selector_specs=MappingProxyType(dict(family.selector_specs)),
+        variant_rules=tuple(
+            VariantRule(MappingProxyType(dict(rule.when)), rule.variant) for rule in family.variant_rules
+        ),
+    )
+    _FAMILIES[id(family.baseline)] = snapshot
+
+
+def get_module_family(target: Callable) -> Optional[ModuleFamily]:
+    """Return the declaration for an exact baseline object.
+
+    Args:
+        target: Requested callable; class subclasses require their own registration.
+
+    Returns:
+        Registered declaration, or None for an ordinary callable.
+    """
+    return _FAMILIES.get(id(target))
+
+
+def get_family_selector_specs(target: Callable) -> Mapping[str, SelectorSpec]:
+    """Return the selector schema for the requested baseline.
+
+    Args:
+        target: Requested replacement callable.
+
+    Returns:
+        Read-only declarations including aliases, or an empty mapping.
+    """
+    family = get_module_family(target)
+    if family is None:
+        return {}
+    return MappingProxyType({
+        spelling: spec for name, spec in family.selector_specs.items()
+        for spelling in (name, *spec.aliases)
+    })
+
+
+def normalize_family_selectors(target: Callable, arguments: Mapping) -> dict:
+    """Replace declared aliases with canonical selector names.
+
+    Args:
+        target: Requested replacement callable.
+        arguments: Explicit selectors and constructor arguments.
+
+    Returns:
+        New arguments with aliases consumed; conflicting spellings are rejected.
+    """
+    args = dict(arguments)
+    family = get_module_family(target)
+    if family is None:
+        return args
+    for name, spec in family.selector_specs.items():
+        for alias in spec.aliases:
+            if alias not in args:
+                continue
+            value = args.pop(alias)
+            _validate_selector_value(family, name, value)
+            if name in args and (type(args[name]) is not type(value) or args[name] != value):
+                raise ValueError(f"ModuleFamily {family.name}: conflicting selectors {name!r} and {alias!r}")
+            args[name] = value
+    return args
+
+
+def _select_variant(
+    family: ModuleFamily, args: dict, *, parallel: bool = False, axis_sizes: Mapping[str, int] | None = None,
+) -> tuple[Callable, str | None, dict[str, Any]]:
+    """Consume target selectors and resolve one concrete constructor for both entry paths."""
+    selectors = {name: args.pop(name, spec.default) for name, spec in family.selector_specs.items()}
+    for name, value in selectors.items():
+        _validate_selector_value(family, name, value)
+    defaults = {name: spec.default for name, spec in family.selector_specs.items()}
+    if family.default_variant is not None:
+        selectors["parallel"] = parallel
+        defaults["parallel"] = False
+    for axis in family.topology_axes:
+        selectors[axis] = (axis_sizes or {}).get(axis, 1) > 1
+        defaults[axis] = False
+    if selectors == defaults:
+        variant = family.default_variant
+    else:
+        matches = [rule.variant for rule in family.variant_rules if selectors == dict(rule.when)]
+        if len(matches) != 1:
+            legal = [defaults, *(dict(rule.when) for rule in family.variant_rules)]
+            raise ValueError(
+                f"ModuleFamily {family.name}: unsupported selector combination {selectors}; legal combinations: {legal}"
+            )
+        variant = matches[0]
+    constructor = family.baseline
+    if variant is not None:
+        module_path, _, name = family.variants[variant].rpartition(".")
+        constructor = getattr(import_module(module_path), name)
+    return constructor, variant, selectors
+
+
+def resolve_module_family_target(target: Callable, arguments: Mapping) -> tuple[Callable, dict]:
+    """Select a registered implementation and validate its ordinary keywords.
+
+    Args:
+        target: Registered baseline or an ordinary replacement callable.
+        arguments: Explicit selector values and constructor arguments.
+
+    Returns:
+        Selected callable and a new argument dictionary without selectors.
+        Ordinary targets retain their existing argument-validation policy.
+    """
+    args = normalize_family_selectors(target, arguments)
+    family = get_module_family(target)
+    if family is None:
+        return target, args
+    if family.default_variant is not None:
+        _validate_deferred_arguments(family, args)
+        return target, args
+    target, _, _ = _select_variant(family, args)
+    target_signature = inspect.signature(target)
+    allowed = {
+        name
+        for name, parameter in target_signature.parameters.items()
+        if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    unknown = set(args) - allowed
+    if unknown:
+        raise TypeError(f"ModuleFamily {family.name}: unknown replacement arguments: {sorted(unknown)}")
+    target_signature.bind_partial(**args)
+    return target, args
+
+
+def _validate_deferred_arguments(family: ModuleFamily, args: Mapping[str, Any]) -> None:
+    """Validate a new-family request without choosing a topology-dependent member."""
+    allowed = set(inspect.signature(family.baseline).parameters) - {"module", "module_fqn", "context", "mesh"}
+    unknown = set(args) - allowed
+    if unknown:
+        raise TypeError(f"ModuleFamily {family.name}: unknown replacement arguments: {sorted(unknown)}")
+    for name in family.selector_specs:
+        if name in args:
+            _validate_selector_value(family, name, args[name])
 
 
 @dataclass(frozen=True)
@@ -117,6 +405,11 @@ class FamilyBuildInfo:
     origin: str
     layout: _FamilyLayout | None = None
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> "FamilyBuildInfo":
+        """Preserve immutable construction provenance across module deepcopy."""
+        del memo
+        return self
+
 
 @dataclass(frozen=True)
 class FamilyBoundary:
@@ -187,12 +480,17 @@ def _context_from_mesh(mesh: Any, context: Mapping[str, Any] | None) -> Mapping[
     return result
 
 
-def resolve_family(request: FamilyRequest, *, context: Mapping[str, Any] | None = None) -> ResolvedFamily:
+def resolve_family(
+    request: FamilyRequest, *, context: Mapping[str, Any] | None = None,
+    config: Any = None, module: nn.Module | None = None,
+) -> ResolvedFamily:
     """Resolve exactly one allowlisted member using the current job context.
 
     Args:
         request: Original family and explicit arguments.
         context: Read-only job topology used for automatic CP/EP selection.
+        config: Model-owned configuration used to derive semantic selectors.
+        module: Source module supplying configuration during replacement.
 
     Returns:
         Concrete construction information without allocating model resources.
@@ -201,8 +499,16 @@ def resolve_family(request: FamilyRequest, *, context: Mapping[str, Any] | None 
     context = context or {}
     axes = _axis_sizes(context)
     args = deepcopy(dict(request.kwargs))
+    if family.derive_selectors is not None:
+        derived = family.derive_selectors(config=config if config is not None else args.get("config"), module=module)
+        if not isinstance(derived, Mapping) or set(derived) - set(family.selector_specs):
+            raise ValueError("derived family selectors must name declared selectors")
+        if set(derived) & set(args):
+            raise ValueError("derived family selectors must come from model configuration")
+        args.update(derived)
     parallel = family.parallel_axis is not None and axes[family.parallel_axis] > 1
-    constructor, variant, selectors = _select_variant(family, args, parallel=parallel)
+    # Select on a copy so explicit construction options remain available to shared members.
+    constructor, variant, selectors = _select_variant(family, dict(args), parallel=parallel, axis_sizes=axes)
     if constructor is family.baseline:
         raise ValueError("a concrete family member cannot be its public factory")
     return ResolvedFamily(
@@ -215,8 +521,12 @@ def _constructor_arguments(
 ) -> dict[str, Any]:
     """Project validated public options onto the selected member's explicit signature."""
     signature = inspect.signature(member.constructor)
-    required = "config" if module is None else "module"
-    if required not in signature.parameters:
+    required = None
+    if module is not None:
+        required = "module"
+    elif config is not None:
+        required = "config"
+    if required is not None and required not in signature.parameters:
         raise TypeError(f"member {member.variant!r} must explicitly accept {required}")
     # FamilyRequest checks public names; family validation sees every option before this point.
     # Members need not declare options used only by another implementation in the family.
@@ -273,17 +583,20 @@ def _build_family_member(
     context: Mapping[str, Any],
 ) -> nn.Module:
     """Construct an already resolved choice without parsing the same request again."""
+    # Registry and selector validation remain usable without loading the tensor runtime.
+    from torch import nn as torch_nn  # pylint: disable=import-outside-toplevel
+
     context = MappingProxyType(dict(context))
     if member.family.validate is not None:
         member.family.validate(config=config, module=module, context=context, member=member)
     config = deepcopy(config)
     result = member.constructor(**_constructor_arguments(member, config, module, module_fqn, context))
-    if not isinstance(result, nn.Module):
+    if not isinstance(result, torch_nn.Module):
         raise TypeError("a family constructor must return nn.Module")
     requires_reset = _validate_initialization_contract(result)
     info = FamilyBuildInfo(request, member, deepcopy(config), "direct" if module is None else "replacement")
     result._hp_family_build_info = info  # pylint: disable=protected-access
-    if config is not None and requires_reset:
+    if module is None and requires_reset:
         result._hp_reset_after_materialization = True  # pylint: disable=protected-access
     return result
 
@@ -302,14 +615,14 @@ def build_family(
 
     Args:
         target: Public family callable, registered name, or preserved request.
-        config: Complete logical model configuration for direct construction.
+        config: Complete logical model configuration for config-based direct construction.
         mesh: Prebuilt job mesh context; select, shard and bind this component when supplied.
             Active CP requires a 'cp' axis in device_mesh. Active EP requires an 'ep' axis
             in fsdp_moe_mesh, or device_mesh when no expert view is supplied.
         module: Existing source module; mutually exclusive with config.
         module_fqn: Source path when converting an existing module.
         context: Optional job constraints; without mesh, may supply logical topology for selection.
-        **kwargs: Explicit selectors and ordinary public factory arguments.
+        **kwargs: Explicit selectors and public construction arguments such as hidden_size and eps.
 
     Returns:
         The concrete member with construction provenance. Logical/meta builds finish physical work at runtime.
@@ -317,6 +630,7 @@ def build_family(
     Note:
         The family validator receives all public options. Each concrete constructor receives
         only the options it explicitly declares; unknown public argument names still raise.
+        Families without a config argument may construct directly from explicit keyword arguments.
     """
     request = _normalize_family_request(target, kwargs)
     arguments = dict(request.kwargs)
@@ -325,10 +639,11 @@ def build_family(
             raise ValueError("config was supplied twice")
         config = arguments.pop("config")
         request = FamilyRequest(request.target, arguments)
-    if (config is None) == (module is None):
+    config_based = "config" in inspect.signature(request.target).parameters
+    if (config is not None and module is not None) or (config is None and module is None and config_based):
         raise ValueError("provide exactly one of config or module")
     context = _context_from_mesh(mesh, context)
-    member = resolve_family(request, context=context)
+    member = resolve_family(request, context=context, config=config, module=module)
     result = _build_family_member(request, member, config=config, module=module,
                                  module_fqn=module_fqn, context=context)
     if mesh is not None:

@@ -2,9 +2,46 @@
 
 Module Family 在构建阶段为同一种模块选择具体实现。用户通过统一的 replacement 入口填写选择参数，框架根据模块族声明的白名单规则选出实现，再复用现有的 Module Replacement 完成模型层匹配和实例安装。
 
-公共 `hyper_parallel.components.modules.GroupedExperts` 使用[新专家族](moe/grouped_experts/README.md)，
-根据作业拓扑选择 local/EP 成员。本页 MXFP8 示例使用保留的旧专家族，显式路径为
-`hyper_parallel.components.modules.grouped_experts.GroupedExperts`。更多模块可通过注册自己的 Family 接入。
+公共 `hyper_parallel.components.modules.GroupedExperts` 使用统一的[路由专家族](moe/grouped_experts/README.md)，
+根据作业拓扑与低精配置自动选择 local / EP / MoonEP 及 MXFP8 / W4A8 / HiF8 成员。更多模块可通过注册自己的 Family 接入。
+
+## 使用 MLP Family
+
+公共 `hyper_parallel.components.modules.MLP` 使用一个中性 `mlp` Family，根据模型配置中的
+`hidden_act` 选择两个独立的数值实现：`silu/swiglu` 选择 SwiGLU，`situ` 选择 SiTU。
+替换时读取源模块的 `config`；也支持已有模型使用的 `hidden_activation` 字段。缺失或不支持的激活声明会报错。
+
+```python
+from hyper_parallel.components.modules import MLP
+
+swiglu = MLP(config=swiglu_config)  # hidden_act="silu"
+situ = MLP(config=situ_config)  # hidden_act="situ"
+```
+
+两者都保留独立的 Gate、Up、Down 参数。SwiGLU 使用 `gate_proj/up_proj/down_proj`；SiTU 默认使用同样的名称，
+也支持在配置中声明 `mlp_state_layout="w1_w3_w2"`。替换已有模块时，SiTU 按源模块识别投影名称，
+保留注册顺序、参数身份和独立冻结状态，源名称优先于配置中的直接构造偏好。
+SwiGLU 的 clamp 和计算精度由配置或源模块 metadata 提供；SiTU 保留自己的 beta、linear_beta 和 FP32 中间计算契约。
+
+共享布局函数按 `projection_names` 解释投影角色，并检查输入别名、参数声明及最终布局。两种激活均支持 TP、SP
+和 CP 序列分片：Gate/Up 按输出维切分，Down 按输入维切分，Down bias 在输出归约后添加。中间宽度必须能被 TP
+度数整除，启用 SP 时本地序列长度也须能被 TP 度数整除。SiTU 的两套参数名称使用相同的分片规则。
+
+[MLP 分布式测试](../../../tests/torch/distributed/test_mlp_tp.py) 在 Ascend/HCCL 上覆盖 TP2、SP 开关、两套 SiTU 参数名称、
+bias 开关、FP32/BF16 和 production/validate 模式，并与未分片模型比较输出、输入梯度及同步后的参数梯度。
+
+调用统一使用 `MLP`，字符串 Family 名称使用 `mlp`：
+
+```python
+from hyper_parallel.components.modules.module_family import build_family
+
+situ = build_family("mlp", config=situ_config)
+```
+
+Family 通过 `derive_selectors(config=..., module=...)` 在统一解析阶段派生内部选择值，直接构造、替换和模型准备
+使用相同规则。公开入口不接受 `activation` 或 `state_layout`；codegen 重建时从配置和源模块重新选择成员。
+MLP 工厂、模块和 SiTU 激活接口统一从 `mlp` 包导出，
+SiTU 数值实现位于 [mlp/situ_mlp.py](mlp/situ_mlp.py)。
 
 ## 使用 GroupedExperts Family
 
@@ -22,31 +59,29 @@ plan_overrides:
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.components.modules.grouped_experts.GroupedExperts
+        _target_: hyper_parallel.components.modules.GroupedExperts
         use_mxfp8: true
         use_fused_mxfp8: true
 ```
 
 两个开关均为严格的布尔类型，默认值均为 `false`：
 
-| `use_mxfp8` | `use_fused_mxfp8` | 构建结果 |
+| `use_mxfp8` | `fused`（兼容别名 `use_fused_mxfp8`） | 构建结果（随 `ep_size` / `moonep` 自动切换拓扑） |
 | --- | --- | --- |
-| `false` | `false` | `GroupedExperts`，沿用源模型的参数 dtype |
-| `true` | `false` | `MXFP8GroupedSwiGLU` |
-| `true` | `true` | `FusedMXFP8GroupedSwiGLU` |
+| `false` | `false` | `GroupedExpertsModule` / `EPGroupedExperts` / `MoonEPGroupedExperts` |
+| `true` | `false` | 非融合 MXFP8（`QuantizedGroupedExperts` / `EPQuantizedGroupedExperts` / `MoonEPQuantizedGroupedExperts`） |
+| `true` | `true` | 双轴融合 MXFP8 SwiGLU（同上对应拓扑的低精成员） |
 | `false` | `true` | 配置错误 |
 
-省略两个开关等价于选择默认实现。`true` 与字符串 `"true"`、整数 `1` 是不同类型，后两者不能替代布尔值。
+省略两个开关等价于选择默认实现。`true` 与字符串 `"true"`、整数 `1` 是不同类型，后两者不能替代布尔值。除布尔开关外，也可在 `replace.implementation` 中配置 `low_precision_dtype_scheme: <scheme_name>` 从 `training.low_precision.dtype_schemes` 解析 `W8A8`、`W4A8`、`Fake-W4A8`（QAT）或 `HiFloat8` 策略（其中 `W8A8` 亦可搭配 `fused: true`）。
 
 - `match` 确定要替换的实例；可选的 `replace.source_type` 校验源类型，`replace.exact_type: true` 排除子类。
 - `replace.implementation._target_` 指定已注册的 baseline；选择参数确定本次使用的具体实现。
-- MXFP8 变体支持三维 packed、无 bias、标准 SwiGLU，并要求路由权重在第二次 GMM 后由外层应用。隐藏维度和专家中间维度须为 32 的倍数。
-- 当前 MXFP8 变体要求 `TP=CP=EP=PP=1`。Family 选择本身不增加并行支持；其他模块原有的并行能力保持各自契约。
-- 运行环境需提供 MXFP8 GMM；融合另需 `npu_swiglu_mx_quant_with_dual_axis` 和 `_npu_swiglu_backward_mx_quant_with_dual_axis`。缺少能力时会报错。
+- MXFP8 / W4A8 变体要求隐藏维度和专家中间维度为 32 的倍数；`HiFloat8` 无块对齐限制。融合 MXFP8 要求路由权重在第二次 GMM 后应用（`routing_weight_mode='output'`）且 `activation_dtype='input'`。
+- 所有低精变体均原生支持 `EP=1`、`EP>1`（含 `overlap_shared_expert` 通信掩盖）与 `MoonEP` 动态副本均衡。
+- 运行环境需提供对应量化 GMM 算子；融合 MXFP8 另需 `npu_swiglu_mx_quant_with_dual_axis` 和 `_npu_swiglu_backward_mx_quant_with_dual_axis`。缺少能力时会报错。
 
-这里的两个开关直接选择固定 MXFP8 路径，不通过 `training.low_precision` 选择数值策略。配置中不要再给同一替换条目绑定 W4/fake 等命名 dtype scheme。Scheme 驱动的 QAT 接口不属于本页描述的入口。
-
-默认实现和低精实现共用 [GroupedExperts](grouped_experts.py) 的持久权重布局与 checkpoint 转换：Gate/Up 为 `[E,H,2I]`，Down 为 `[E,I,H]`。非 meta 源参数需要转置时复制已有值；布局已匹配时复用原 Parameter；meta 参数通过原 checkpoint 或初始化流程填值。应在替换完成后建立优化器。
+默认实现和低精实现共用 [grouped_experts.py](moe/grouped_experts/grouped_experts.py) 的持久权重布局与 checkpoint 转换：Gate/Up 为 `[E,2I,H]`，Down 为 `[E,H,I]`。布局已匹配时复用原 Parameter；meta 参数通过原 checkpoint 或初始化流程填值。应在替换完成后建立优化器。
 
 ## 配置如何生效
 
@@ -71,12 +106,12 @@ flowchart TD
 `ReplacementTarget` 同时保留用户请求的 baseline、显式选择参数和最终 callable。重新选择或序列化时保留配置意图；真正构建时，选择参数已从普通构造参数中移除。
 
 ```python
-from hyper_parallel.components.modules.grouped_experts import GroupedExperts
+from hyper_parallel.components.modules import GroupedExperts
 from hyper_parallel.trainer.config.replacement import ReplacementTarget
 
 target = ReplacementTarget(
     GroupedExperts,
-    target_path="hyper_parallel.components.modules.grouped_experts.GroupedExperts",
+    target_path="hyper_parallel.components.modules.GroupedExperts",
     use_mxfp8=True,
 )
 fused = target.replace(use_fused_mxfp8=True)
@@ -88,7 +123,7 @@ serialized = fused.to_dict()
 
 ## Family 声明与规则
 
-[family.py](family.py) 提供以下声明：
+[module_family.py](module_family.py) 提供以下声明：
 
 | 类型／字段 | 含义 |
 | --- | --- |
@@ -119,7 +154,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules.family import (
+from hyper_parallel.components.modules.module_family import (
     ModuleFamily,
     SelectorSpec,
     VariantRule,
@@ -200,9 +235,9 @@ plan_overrides:
 
 | 位置 | 职责 |
 | --- | --- |
-| [family.py](family.py) | 注册、白名单匹配与构造参数检查 |
-| [grouped_experts.py](grouped_experts.py) | 内置 Family 登记、参数与路由契约 |
-| [mxfp8_grouped_swiglu.py](mxfp8_grouped_swiglu.py) | 两种低精模块的本地计算 |
+| [module_family.py](module_family.py) | 注册、白名单匹配与构造参数检查 |
+| [grouped_experts_family.py](moe/grouped_experts/grouped_experts_family.py) | 路由与低精专家 Family 登记、切分与校验 |
+| [quantized_grouped_experts.py](moe/grouped_experts/quantized_grouped_experts.py) | 低精专家本地计算与策略绑定（复用 local/EP/MoonEP） |
 | [trainer/config/replacement.py](../../trainer/config/replacement.py) | 选型配置、复制与序列化 |
 | [trainer/config/resolver.py](../../trainer/config/resolver.py) | replacement 专用解析入口 |
 | [trainer/config/parallelism.py](../../trainer/config/parallelism.py) | 配置到替换规格的接线 |

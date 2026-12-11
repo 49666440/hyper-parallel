@@ -18,17 +18,109 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import Future
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 from unittest.mock import MagicMock, patch
+
+import torch
 
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     LATEST_CHECKPOINT_FILE,
     STEP_PREFIX,
     DistributedCheckpointer,
+    _ModelStrictLoadPlanner,
+    initialize_optimizer_state,
 )
+from hyper_parallel.trainer.callbacks.checkpoint_callback import CheckpointerCallback
+from hyper_parallel.core.distributed_checkpoint import load as dcp_load, save as dcp_save
+from hyper_parallel.core.optimizer.adamw import AdamW
+from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 
 _CHECKPOINTER_MODULE = "hyper_parallel.components.checkpoint.dcp_checkpointer"
+
+
+class TestOptimizerStateInitialization(unittest.TestCase):
+    """Inactive optimizer leaves do not prevent active moments from being restored."""
+
+    def test_inactive_leaf_does_not_block_trainable_muon(self) -> None:
+        """Empty and frozen leaves need no allocation, while Muon still gets momentum."""
+        for inactive in ("empty", "frozen"):
+            with self.subTest(inactive=inactive):
+                model = torch.nn.Linear(4, 4)
+                muon = Muon([model.weight], lr=0.01)
+                adamw = AdamW([model.bias] if inactive == "frozen" else [{"params": []}], lr=0.01)
+                if inactive == "frozen":
+                    model.bias.requires_grad_(False)
+                optimizer = ChainedOptimizer(model, {"muon": muon, "adamw": adamw})
+                optimizer.defer_parameter_binding()
+                optimizer.bind_parameter_layouts(None)
+                with patch.object(muon, "step") as muon_step, patch.object(adamw, "step") as adamw_step:
+                    self.assertTrue(initialize_optimizer_state(optimizer))
+                muon_step.assert_not_called()
+                adamw_step.assert_not_called()
+                self.assertFalse(adamw.state)
+                torch.testing.assert_close(muon.state[model.weight]["momentum_buffer"],
+                                           torch.zeros_like(model.weight), rtol=0, atol=0)
+
+    def test_fully_inactive_optimizer_needs_no_state(self) -> None:
+        """An optimizer with no trainable parameters is ready without a dummy step."""
+        for params in ([], [torch.nn.Parameter(torch.ones(2), requires_grad=False)]):
+            with self.subTest(empty=not params):
+                optimizer = AdamW([{"params": params}], lr=0.01)
+                with patch.object(optimizer, "step") as step:
+                    self.assertTrue(initialize_optimizer_state(optimizer))
+                step.assert_not_called()
+                self.assertFalse(optimizer.state)
+
+    def test_inactive_leaf_does_not_hide_active_initialization_failure(self) -> None:
+        """Existing gradients still block priming when an inactive leaf is also present."""
+        model = torch.nn.Linear(4, 4)
+        muon = Muon([model.weight], lr=0.01)
+        empty = AdamW([{"params": []}], lr=0.01)
+        optimizer = ChainedOptimizer(model, {"muon": muon, "empty": empty})
+        model.weight.grad = torch.ones_like(model.weight)
+        self.assertFalse(initialize_optimizer_state(optimizer))
+        self.assertFalse(muon.state)
+        torch.testing.assert_close(model.weight.grad, torch.ones_like(model.weight), rtol=0, atol=0)
+
+
+class TestPartialOptimizerRestore(unittest.TestCase):
+    """Partial loading preserves initialized slots and ignores unrequested saved keys."""
+
+    def setUp(self) -> None:
+        """Exercise checkpoint files without creating a distributed process group."""
+        for target, kwargs in (
+            ("torch.distributed.get_rank", {"return_value": 0}),
+            ("torch.distributed.get_world_size", {"return_value": 1}),
+            ("torch.distributed.barrier", {}),
+        ):
+            patcher = patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_partial_optimizer_payload_preserves_missing_slots(self) -> None:
+        """Feature: Existing partial optimizer loading semantics.
+
+        Description: Read real DCP files with absent, partial or extra optimizer state.
+        Expectation: Available requested slots load; absent slots keep their initial values.
+        """
+        for variant in ("absent", "partial", "extra"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as directory:
+                saved = {"model": {"weight": torch.ones(2)}}
+                if variant != "absent":
+                    saved["optimizer"] = {"momentum": torch.full((2,), 3.0)}
+                if variant == "extra":
+                    saved["optimizer"]["unrequested"] = torch.full((2,), 7.0)
+                dcp_save(saved, checkpoint_id=directory, no_dist=True)
+                payload = {"optimizer": {"momentum": torch.zeros(2), "missing": torch.zeros(2)}}
+                dcp_load(payload, checkpoint_id=directory, no_dist=True,
+                     planner=_ModelStrictLoadPlanner(strict_model=False))
+                torch.testing.assert_close(payload["optimizer"]["momentum"],
+                                           torch.full((2,), 0.0 if variant == "absent" else 3.0), rtol=0, atol=0)
+                torch.testing.assert_close(payload["optimizer"]["missing"], torch.zeros(2), rtol=0, atol=0)
+                self.assertNotIn("unrequested", payload["optimizer"])
 
 
 def _pointer_value(checkpoint_dir: str) -> Optional[int]:
@@ -38,6 +130,90 @@ def _pointer_value(checkpoint_dir: str) -> Optional[int]:
         return None
     with open(pointer_path, encoding="utf-8") as handle:
         return int(handle.read().strip())
+
+
+class TestCheckpointRestorePath(unittest.TestCase):
+    """Resolve trainer restore paths before dense and external state loading."""
+
+    def test_explicit_root_resolves_pointer_and_scan_fallback(self) -> None:
+        """Feature: Root restore.
+
+        Description: Resolve valid and stale pointers.
+
+        Expectation: The callback selects a complete step, skipping incomplete saves.
+        """
+        with tempfile.TemporaryDirectory() as root:
+            steps = {}
+            for step in (5, 10):
+                path = os.path.join(root, f"{STEP_PREFIX}{step}")
+                os.mkdir(path)
+                with open(os.path.join(path, ".metadata"), "wb"):
+                    pass
+                steps[step] = path
+            os.mkdir(os.path.join(root, f"{STEP_PREFIX}20"))
+            callback = CheckpointerCallback.__new__(CheckpointerCallback)
+            callback._restore_from = root
+            callback.checkpointer = DistributedCheckpointer()
+            for pointer, expected in (("5", 5), ("20", 10), ("invalid", 10), (None, 10)):
+                with self.subTest(pointer=pointer):
+                    pointer_path = os.path.join(root, LATEST_CHECKPOINT_FILE)
+                    if pointer is None:
+                        os.remove(pointer_path)
+                    else:
+                        with open(pointer_path, "w", encoding="utf-8") as handle:
+                            handle.write(pointer)
+                    self.assertEqual(callback._resolve_restore_path(), steps[expected])
+            callback._restore_from = steps[5]
+            self.assertEqual(callback._resolve_restore_path(), steps[5])
+
+    def test_empty_root_is_rejected(self) -> None:
+        """Feature: Root validation.
+
+        Description: Resolve an empty directory.
+
+        Expectation: DCP reports no complete checkpoint before loading external state.
+        """
+        with tempfile.TemporaryDirectory() as root:
+            callback = CheckpointerCallback.__new__(CheckpointerCallback)
+            callback._restore_from = root
+            callback.checkpointer = DistributedCheckpointer()
+            with self.assertRaisesRegex(FileNotFoundError, "No complete checkpoint"):
+                callback._resolve_restore_path()
+
+
+class TestOptionalExtraState(unittest.TestCase):
+    """Do not mistake fresh loading templates for persisted data or metrics."""
+
+    def test_legacy_and_current_optional_fields_roundtrip(self) -> None:
+        """Feature: Extra-state migration.
+
+        Description: Load old and new checkpoint metadata.
+
+        Expectation: Both layouts restore saved metrics and never synthesize absent data state.
+        """
+        with ExitStack() as stack:
+            stack.enter_context(patch("hyper_parallel.core.distributed_checkpoint.api.dist.get_rank", return_value=0))
+            stack.enter_context(patch(
+                "hyper_parallel.core.distributed_checkpoint.api.dist.get_world_size", return_value=1))
+            stack.enter_context(patch("hyper_parallel.core.distributed_checkpoint.api.dist.barrier"))
+            for per_rank in (True, False):
+                for mode in ("missing", "legacy", "current"):
+                    with self.subTest(per_rank=per_rank, mode=mode), tempfile.TemporaryDirectory() as path:
+                        extra = {"global_step": 5}
+                        if mode != "missing":
+                            extra["train_dataloader"] = {"consumed_samples": 40}
+                        if mode == "current":
+                            extra["environ_meter"] = {"consumed_samples": 40, "consumed_tokens": 80}
+                        checkpointer = DistributedCheckpointer(extra_state_per_rank=per_rank)
+                        checkpointer.save(path, {"model": {"weight": torch.ones(1)}, "extra_state": extra},
+                                          global_step=5)
+                        target = {"model": {"weight": torch.zeros(1)}}
+                        checkpointer.load(path, target, extra_state_skeleton={
+                            "global_step": 0,
+                            "train_dataloader": {"consumed_samples": 0},
+                            "environ_meter": {"consumed_samples": 0, "consumed_tokens": 0},
+                        })
+                        self.assertEqual(target["extra_state"], extra)
 
 
 class TestDistributedCheckpointerPublish(unittest.TestCase):

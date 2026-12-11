@@ -28,12 +28,16 @@ import torch
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig, build_pass_config_from_trainer_config
 from hyper_parallel.compile.trainer import GraphTrainer
+from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import infer_slice_area_by_layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo
+from hyper_parallel.core.optimizer.adamw import AdamW
+from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.compile import _resolve_compile_config
 from hyper_parallel.distributed.mesh import MeshContext
@@ -49,6 +53,7 @@ from hyper_parallel.trainer.config import (
     OptimizerConfig,
     Target,
     TrainerConfig,
+    TrainingConfig,
 )
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 
@@ -120,14 +125,64 @@ class TestGraphModeIntegration(unittest.TestCase):
         base._build_graph_compiler()
         self.assertIsNone(base.graph_compiler)
 
-    def test_deferred_graph_optimizer_rejects_cold_restore_and_swap(self):
-        """Reject unsupported settings before creating graph optimizer views or attaching swap."""
-        for is_muon, fp32_main in ((True, False), (False, True)):
-            for swap, restore, expected in (
-                (True, False, "optimizer.swap.enabled"),
-                (False, True, "checkpoint.restore_optimizer=false"),
-            ):
-                with self.subTest(muon=is_muon, fp32_main=fp32_main, swap=swap, restore=restore):
+    def test_graph_muon_restore_defers_parameter_binding(self):
+        """Muon without FP32 main parameters accepts restore before graph binding."""
+        chain = Mock(chained_optimizers=[SimpleNamespace(is_muon=True)])
+        target = Mock()
+        target.build.return_value.get_optimizer.return_value = chain
+        base = BaseTrainer.__new__(BaseTrainer)
+        base.model = torch.nn.Linear(2, 2)
+        base.config = SimpleNamespace(
+            compile=CompileConfig(enabled=True, use_joint_graph=True),
+            training=TrainingConfig(),
+            optimizer=SimpleNamespace(
+                target=target, fp32_main_params=False, swap=SimpleNamespace(enabled=False),
+            ),
+            checkpoint=SimpleNamespace(restore_from="LATEST", restore_optimizer=True),
+        )
+
+        base._build_optimizer()
+
+        chain.defer_parameter_binding.assert_called_once_with()
+        self.assertTrue(base._optimizer_needs_layouts)
+        self.assertIs(base.optimizer, chain)
+
+    def test_graph_fp32_restore_defers_parameter_binding(self):
+        """Accept FP32 main-parameter restore for AdamW and Muon before graph binding."""
+        for is_muon in (False, True):
+            with self.subTest(muon=is_muon):
+                base = BaseTrainer.__new__(BaseTrainer)
+                base.model = torch.nn.Linear(2, 2, bias=False).to(torch.bfloat16)
+                optimizer_type = Muon if is_muon else AdamW
+                leaf = optimizer_type(list(base.model.parameters()), lr=0.01)
+                chain = ChainedOptimizer(base.model, {"muon" if is_muon else "adamw": leaf}, flatten=True)
+                target = Mock()
+                target.build.return_value.get_optimizer.return_value = chain
+                base.config = SimpleNamespace(
+                    compile=CompileConfig(enabled=True, use_joint_graph=True),
+                    training=TrainingConfig(),
+                    optimizer=SimpleNamespace(
+                        target=target, fp32_main_params=True, swap=SimpleNamespace(enabled=False),
+                    ),
+                    checkpoint=SimpleNamespace(restore_from="LATEST", restore_optimizer=True),
+                )
+
+                with patch.object(chain, "defer_parameter_binding", wraps=chain.defer_parameter_binding) as defer:
+                    base._build_optimizer()
+
+                defer.assert_called_once_with()
+                self.assertTrue(base._optimizer_needs_layouts)
+                self.assertIsInstance(base.optimizer, Float16OptimizerWithFloat16Params)
+                self.assertIs(base.optimizer.optimizer, chain)
+                self.assertIsNotNone(chain.parameter_views)
+                self.assertFalse(chain.parameter_views.bound)
+                self.assertEqual(base.optimizer.optimizer_param_by_model_param, {})
+
+    def test_deferred_graph_optimizer_rejects_swap(self):
+        """Reject swap before creating graph optimizer views, including when restoring."""
+        for is_muon, fp32_main in ((True, False), (False, True), (True, True)):
+            for restore in (False, True):
+                with self.subTest(muon=is_muon, fp32_main=fp32_main, restore=restore):
                     chain = Mock(chained_optimizers=[SimpleNamespace(is_muon=is_muon)])
                     target = Mock()
                     target.build.return_value.get_optimizer.return_value = chain
@@ -135,12 +190,13 @@ class TestGraphModeIntegration(unittest.TestCase):
                     base.model = torch.nn.Linear(2, 2)
                     base.config = SimpleNamespace(
                         compile=CompileConfig(enabled=True, use_joint_graph=True),
+                        training=TrainingConfig(),
                         optimizer=SimpleNamespace(
-                            target=target, fp32_main_params=fp32_main, swap=SimpleNamespace(enabled=swap),
+                            target=target, fp32_main_params=fp32_main, swap=SimpleNamespace(enabled=True),
                         ),
                         checkpoint=SimpleNamespace(restore_from="LATEST", restore_optimizer=restore),
                     )
-                    with self.assertRaisesRegex(ValueError, expected):
+                    with self.assertRaisesRegex(ValueError, "optimizer.swap.enabled"):
                         base._build_optimizer()
                     chain.defer_parameter_binding.assert_not_called()
 
@@ -510,22 +566,34 @@ class TestGraphModeIntegration(unittest.TestCase):
             f"overlap flag mismatch: expected=True, got={pass_config.enable_overlap}",
         )
 
-    def test_build_pass_config_projects_offload_tuning(self):
-        """Graph-only offload budget/prefetch are reachable from trainer config."""
+    def test_build_pass_config_projects_ac_swap(self):
+        """Graph swap is projected from ``activation_checkpoint.*.swap``."""
+        activation_checkpoint = SimpleNamespace(
+            mode="selective",
+            full=None,
+            selective=SimpleNamespace(
+                recompute_regions=[
+                    SimpleNamespace(module_path="self_attn", layers=[0])
+                ],
+                recompute_modules=[],
+                swap_regions=[SimpleNamespace(module_path="mlp", layers=[1])],
+                group_swap=False,
+                cpu_pool_mb=None,
+            ),
+        )
         config = SimpleNamespace(
             fsdp_config=SimpleNamespace(dp_shard_size=1, edp_shard_size=1),
-            activation_swap="attention",
-            compile=SimpleNamespace(
-                offload_budget_gb=8.0,
-                offload_prefetch_n_layers=2,
-            ),
+            activation_checkpoint=activation_checkpoint,
         )
 
         pass_config = build_pass_config_from_trainer_config(config)
 
-        self.assertEqual(pass_config.activation_swap, "attention")
-        self.assertEqual(pass_config.offload_budget_gb, 8.0)
-        self.assertEqual(pass_config.offload_prefetch_n_layers, 2)
+        self.assertEqual(pass_config.ac_mode, "selective")
+        self.assertEqual(
+            pass_config.ac_selective_recompute_regions, [("self_attn", [0])]
+        )
+        self.assertEqual(pass_config.ac_selective_swap_regions, [("mlp", [1])])
+        self.assertIs(pass_config.ac_config, activation_checkpoint)
 
 
 class TestGraphParameterLayout(unittest.TestCase):

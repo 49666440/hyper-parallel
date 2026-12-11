@@ -62,7 +62,7 @@ class W4A8GroupedLinear(GroupedLinear):
 
     @property
     def weight_forward_is_rowwise(self) -> bool:
-        """Use the row-wise weight view in the forward NN GMM."""
+        """Use the row-wise ``[E, O, K]`` weight view in the forward NT GMM."""
         return True
 
     def quantize_input(
@@ -90,7 +90,13 @@ class W4A8GroupedLinear(GroupedLinear):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensor:
-        """Quantize expert weights for the native W4A8 weight role."""
+        """Select the optimizer-maintained packed MXFP4 weight buffers.
+
+        Args:
+            weight: Persistent computation weight in model parameter orientation.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
+        """
         return self.quantizer.quantize_weight(
             weight,
             rowwise=rowwise,
@@ -117,11 +123,11 @@ class W4A8GroupedLinear(GroupedLinear):
 
     @staticmethod
     def _select_operands(left, right, layout: str):
-        """Select directional data and scales for one native GMM layout."""
-        if layout == "NN":
+        """Select directional data and scales for one native GMM layout on ``[E, O, K]`` weights."""
+        if layout == "NT":
             left_data, left_scale = left.row_data, left.row_scale
             right_data, right_scale = right.row_data, right.row_scale
-        elif layout == "NT":
+        elif layout == "NN":
             left_data, left_scale = left.row_data, left.row_scale
             right_data, right_scale = right.col_data, right.col_scale
         elif layout == "TN":

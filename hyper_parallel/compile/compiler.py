@@ -34,6 +34,8 @@ __all__ = ["GraphCompiler"]
 
 import logging
 import math
+import random
+from contextlib import contextmanager
 from copy import copy
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -63,10 +65,25 @@ from .passes.pipeline import PassPipeline
 from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
 from .passes.activation_checkpoint import prepare_activation_checkpoint
+from .passes.aclgraph_runtime import teardown_aclgraph
 from .tracer.dynamic_shapes import normalize_dynamic_arg_dims
-from .tracer.graph_tracer import run_traced_graph, trace_model_graph
+from .tracer.graph_tracer import logical_parameter_shapes, run_traced_graph, trace_model_graph
 
 _LOG = logging.getLogger(__name__)
+
+
+@contextmanager
+def _preserve_python_rng():
+    """Keep tracing and graph passes from advancing the training RNG.
+
+    Lazy compilation happens again after checkpoint restore. Compiler-only
+    random draws must not change the restored Python random stream.
+    """
+    state = random.getstate()
+    try:
+        yield
+    finally:
+        random.setstate(state)
 
 
 class GraphCompiler:
@@ -153,6 +170,7 @@ class GraphCompiler:
         self._source_parameter_layouts = None
         self._source_layout_signature = None
         self._post_compile_hooks: List[Callable[[], None]] = []
+        self._post_compile_error: Optional[BaseException] = None
         self._compile_started = False
         self.device = device or torch.device(get_device_type())
 
@@ -245,13 +263,7 @@ class GraphCompiler:
 
     @property
     def source_parameter_layouts(self) -> Optional[dict]:
-        """Pre-FSDP layouts for source-local parameters, available before compile.
-
-        A restored checkpoint is loaded before the lazy compile, when TP/EP
-        parameters are source-local plain tensors rather than sharded storage.
-        Describing that state lets DCP map a global checkpoint onto the correct
-        local slice instead of treating every rank as the first shard.
-        """
+        """Layouts of live parameter storage before compile, including pre-initialized FSDP shards."""
         if self._joint_graph is not None:
             return None
         parameters = dict(self.model.named_parameters())
@@ -292,18 +304,19 @@ class GraphCompiler:
         self._expert_param_names = self._discover_expert_param_names()
 
     def _discover_expert_param_names(self) -> set[str]:
-        """Return FQNs of parameters owned by modules exposing local experts."""
+        """Resolve EP parameter owners and their aliases from source layouts or bound local experts."""
         parameters = {
             id(parameter)
             for module in self.model.modules()
             if hasattr(module, "local_expert_count")
             for parameter in module.parameters(recurse=False)
         }
-        return {
-            name
-            for name, parameter in self.model.named_parameters(remove_duplicate=False)
-            if id(parameter) in parameters
-        }
+        named = dict(self.model.named_parameters(remove_duplicate=False))
+        # EP ownership also covers public module families and row-sharded Engram tables.
+        for name, (_, mesh) in (self.source_shard_info or {}).items():
+            if name in named and "ep" in (getattr(mesh, "mesh_dim_names", None) or ()):
+                parameters.add(id(named[name]))
+        return {name for name, parameter in named.items() if id(parameter) in parameters}
 
     def _validate_compile_mode(self) -> None:
         """Reject unsupported ownership and dynamic pipeline combinations."""
@@ -350,6 +363,7 @@ class GraphCompiler:
             )
         return mixed_precision
 
+    @_preserve_python_rng()
     def compile(self, **inputs: Any) -> None:
         """
         Compile model into parallel graph
@@ -392,7 +406,7 @@ class GraphCompiler:
             ac_scope = prepare_activation_checkpoint(self.model, self.pass_config)
 
         self._bind_parameter_meshes()
-        self._parameter_shapes = {name: tuple(param.shape) for name, param in self.model.named_parameters()}
+        self._parameter_shapes = logical_parameter_shapes(self.model)
         self._layout_signature = None
 
         self._mixed_precision = self._build_mixed_precision()
@@ -411,24 +425,31 @@ class GraphCompiler:
         pipeline = PassPipeline.from_config(self.pass_config, self.parallel_plan)
 
         pass_kwargs = self._build_pass_kwargs()
-        # Terminal backend compilation (InductorPass) sizes its regions from
-        # the tracer's fake example inputs; every other pass ignores them.
+        # Backend compilation and capture passes use fake inputs to refresh
+        # metadata on regions transformed by earlier passes.
         pass_kwargs["example_inputs"] = joint_graph.example_inputs
         if ac_scope is not None:
             pass_kwargs["ac_scope"] = ac_scope
 
-        # Passes mutate ``graph_module`` in place and return it, so the
-        # transformed graph lives on ``joint_graph`` for ``forward_backward``.
-        # Only the mutating passes make a retry unsafe, so guard from here.
+        # Mutating passes make retries unsafe even if a later backend fails.
         self._compile_started = True
-        pipeline.run(joint_graph.graph_module, **pass_kwargs)
+        # Partitioning passes may return a new GraphModule.
+        joint_graph.graph_module = pipeline.run(joint_graph.graph_module, **pass_kwargs)
 
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
-        for hook in hooks:
-            hook()
+        self._run_post_compile_hooks(hooks)
+
+    def _run_post_compile_hooks(self, hooks: List[Callable[[], None]]) -> None:
+        """Keep a failed initialization from exposing a partially restored graph."""
+        try:
+            for hook in hooks:
+                hook()
+        except BaseException as exc:
+            self._post_compile_error = exc
+            raise
 
     def add_post_compile_hook(self, hook: Callable[[], None]) -> None:
         """Run ``hook`` once the next lazy compile has sharded the live model.
@@ -437,8 +458,12 @@ class GraphCompiler:
             hook: No-argument callable invoked after the passes mutate the live
                 model; if compilation already happened it runs immediately.
         """
+        if self._post_compile_error is not None:
+            raise RuntimeError(
+                "Graph post-compile initialization failed; rebuild the trainer"
+            ) from self._post_compile_error
         if self.is_compiled:
-            hook()
+            self._run_post_compile_hooks([hook])
             return
         self._post_compile_hooks.append(hook)
 
@@ -468,7 +493,7 @@ class GraphCompiler:
         checkpoint_metadata.attach_shard_metadata(self, strict_strided=strict_strided)
 
     def attach_source_shard_metadata(self) -> None:
-        """Annotate source-local parameters for pre-compile checkpoint load/save."""
+        """Annotate live parameter shards for checkpointing before compile."""
         checkpoint_metadata.attach_source_shard_metadata(self)
 
     def forward_backward(self, **inputs: Any) -> Any:
@@ -489,6 +514,10 @@ class GraphCompiler:
             the gradients (empty when ``train_fn`` returned a bare loss
             tensor).
         """
+        if self._post_compile_error is not None:
+            raise RuntimeError(
+                "Graph post-compile initialization failed; rebuild the trainer"
+            ) from self._post_compile_error
         if self._joint_graph is None:
             self.compile(**inputs)
 
@@ -506,6 +535,11 @@ class GraphCompiler:
         """
         self._pytree_pre_hook = hook
         return self
+
+    def close(self) -> None:
+        """Release captured graphs before distributed process-group teardown."""
+        if self._joint_graph is not None:
+            teardown_aclgraph(self._joint_graph.graph_module)
 
     def to(self, device: torch.device) -> "GraphCompiler":
         """Move the model to ``device`` and remember it for graph execution.
@@ -1170,7 +1204,8 @@ class GraphCompiler:
         Accumulation (not overwrite) keeps ``forward_backward`` composable:
         several micro-batch steps may run before the caller's optimizer step
         (which ends with ``zero_grad``), so per-step grads must sum into
-        ``param.grad``.
+        ``param.grad``. Consume the owned graph outputs as each gradient is
+        copied or accumulated, shortening the lifetime of the returned shards.
         """
         # ``state_is_param`` is attached to the traced GraphModule by
         # ``trace_model_graph``, not to the JointGraph dataclass itself.
@@ -1190,7 +1225,10 @@ class GraphCompiler:
         precision = self._mixed_precision
         use_main = precision is not None and precision.policy.apply_grad_on_fp32_main_grad
         attribute = "main_grad" if use_main else "grad"
-        for param, grad in zip(trainable, grads):
+        # Keep the FQN order while releasing each output in constant time.
+        grads.reverse()
+        for param in trainable:
+            grad = grads.pop()
             if precision is not None and not use_main:
                 # Eager rounds each reduced microbatch before adding to storage-dtype .grad.
                 grad = grad.to(param.dtype)

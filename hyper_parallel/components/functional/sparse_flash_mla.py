@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""SparseFlashMla forward/backward adapter for CSA with scalar attention sinks."""
+"""SparseFlashMla adapters for compressed banks and explicit original-token routes."""
 
 from __future__ import annotations
 
@@ -22,6 +22,10 @@ from itertools import accumulate
 from typing import Any, Callable
 
 import torch
+from torch.autograd.function import once_differentiable
+
+
+_A5_DEVICE_MARKERS = ("Ascend950", "Ascend910_95")
 
 
 def pack_ranges(tensor: torch.Tensor, ranges: tuple[tuple[int, int], ...]) -> torch.Tensor:
@@ -52,6 +56,43 @@ class CSATNDPlan:
     q_lengths: tuple[int, ...]
     k_lengths: tuple[int, ...]
     residuals: tuple[int, ...]
+
+    @property
+    def query_offsets(self) -> tuple[int, ...]:
+        """Right-aligned query origin for original-token causal prefix plans."""
+        return tuple(k-q for q, k in zip(self.q_lengths, self.k_lengths))
+
+    @property
+    def query_starts(self) -> tuple[int, ...]:
+        """Host cumulative query boundaries, including both endpoints."""
+        return (0, *accumulate(self.q_lengths))
+
+    def validate_shape(self, query: torch.Tensor, key: torch.Tensor) -> None:
+        """Reject a mismatched compact bank before entering a fused kernel."""
+        if query.shape[:2] != (1, sum(self.q_lengths)) or key.shape[:2] != (1, sum(self.k_lengths)):
+            raise ValueError("compact sparse Q/K tensors do not match document lengths")
+
+    def query_positions(self, device: torch.device | str) -> torch.Tensor:
+        """Original-token prefix positions; no device-to-host length reads."""
+        return torch.cat([torch.arange(offset, offset+length, device=device)
+                          for length, offset in zip(self.q_lengths, self.query_offsets)])
+
+    def query_key_starts(self, device: torch.device | str, pool_size: int = 1) -> torch.Tensor:
+        """Start of each query's document in the concatenated original/pooled bank."""
+        starts = (0, *accumulate(k // pool_size for k in self.k_lengths))
+        return torch.cat([torch.full((q,), start, dtype=torch.long, device=device)
+                          for q, start in zip(self.q_lengths, starts)])
+
+    def valid_query_count(self, pool_size: int) -> int:
+        """Number of local queries with at least one visible complete pool."""
+        return sum(max(0, q-max(0, pool_size-1-offset))
+                   for q, offset in zip(self.q_lengths, self.query_offsets))
+
+    def cumulative(self, device: torch.device | str, dtype: torch.dtype = torch.int64,
+                   pool_size: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+        """Kernel boundaries for the same Q partition and an optionally pooled K bank."""
+        keys = self.k_lengths if pool_size == 1 else tuple(k // pool_size for k in self.k_lengths)
+        return _cumulative_lengths(self.q_lengths, keys, device, dtype)
 
     def query(self, tensor: torch.Tensor) -> torch.Tensor:
         """Pack a [1,Q,...] tensor in the plan's document order."""
@@ -96,6 +137,40 @@ class CSATNDPlan:
             cursor += end-start
 
 
+def _compact_ranges(lengths: tuple[int, ...]) -> tuple[tuple[int, int], ...]:
+    """Map document lengths to ranges in an already compacted bank."""
+    boundaries = (0, *accumulate(lengths))
+    return tuple(zip(boundaries[:-1], boundaries[1:]))
+
+
+@lru_cache(maxsize=128)
+def causal_prefix_plan(query_lengths: tuple[int, ...], key_lengths: tuple[int, ...]) -> CSATNDPlan:
+    """Reuse the CSA2 TND plan for compact local Q and original-token KV prefixes.
+
+    The query interval ends at its prefix's last token. Unlike compressed CSA2
+    keys, this bank contains original tokens, so Q cannot be longer than K.
+    Padding and empty query documents must be removed before this boundary.
+    """
+    if not query_lengths or len(query_lengths) != len(key_lengths):
+        raise ValueError("sparse layout requires matching nonempty query/key document lengths")
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in query_lengths + key_lengths):
+        raise ValueError("compact sparse document lengths must be positive integers")
+    if any(q > k for q, k in zip(query_lengths, key_lengths)):
+        raise ValueError("each causal KV prefix must cover its query interval")
+    segments = tuple((qs, qe, ks, ke, 0) for (qs, qe), (ks, ke) in zip(
+        _compact_ranges(query_lengths), _compact_ranges(key_lengths)))
+    return csa_tnd_plan(segments, 1)
+
+
+@lru_cache(maxsize=128)
+@torch.inference_mode(False)
+def _cumulative_lengths(query_lengths: tuple[int, ...], key_lengths: tuple[int, ...],
+                        device: torch.device | str, dtype: torch.dtype) -> tuple:
+    """Cache only boundary tensors; callers needing no row offsets allocate none."""
+    return (torch.tensor((0, *accumulate(query_lengths)), device=device, dtype=dtype),
+            torch.tensor((0, *accumulate(key_lengths)), device=device, dtype=dtype))
+
+
 @lru_cache(maxsize=128)
 def csa_tnd_plan(segments: tuple, ratio: int, has_keys: bool = True) -> CSATNDPlan | None:
     """Separate true SWA-only/empty-prefix queries without inventing valid keys."""
@@ -114,8 +189,7 @@ def csa_tnd_plan(segments: tuple, ratio: int, has_keys: bool = True) -> CSATNDPl
 @torch.inference_mode(False)
 def _device_lengths(plan: CSATNDPlan, device: torch.device) -> tuple:
     """Cache by the complete document partition, not merely by total Q/K sizes."""
-    cu_q = torch.tensor((0, *accumulate(plan.q_lengths)), device=device, dtype=torch.int32)
-    cu_k = torch.tensor((0, *accumulate(plan.k_lengths)), device=device, dtype=torch.int32)
+    cu_q, cu_k = _cumulative_lengths(plan.q_lengths, plan.k_lengths, device, torch.int32)
     residuals = torch.tensor(plan.residuals, device=device, dtype=torch.int32)
     offsets = torch.tensor([s for s, _ in plan.k_ranges], device=device, dtype=torch.int32)
     lengths = torch.tensor(plan.q_lengths, device=device, dtype=torch.int64)
@@ -155,11 +229,34 @@ def _load_attention_ops() -> tuple[Callable[..., Any], Callable[..., Any], Calla
 
 
 @lru_cache(maxsize=1)
-def _load_attention_grad_metadata_op() -> Callable[..., Any] | None:
-    """Resolve scheduling metadata exposed by newer native gradient bindings."""
-    # The optional extension is needed only for explicitly selected native calls.
-    import cann_ops_transformer  # pylint: disable=import-outside-toplevel
-    return getattr(cann_ops_transformer, "sparse_flash_mla_grad_metadata", None)
+def _load_attention_grad_metadata_op() -> Callable[..., Any]:
+    """Import the A5-only backward scheduling entry when it will be used."""
+    try:
+        from cann_ops_transformer import sparse_flash_mla_grad_metadata  # pylint: disable=import-outside-toplevel
+    except ImportError as err:
+        raise RuntimeError(
+            "Ascend 950/A5 requires cann_ops_transformer.sparse_flash_mla_grad_metadata. "
+            "See hyper_parallel/components/functional/README.md for ops-transformer installation, "
+            "environment setup and tested versions."
+        ) from err
+
+    if callable(sparse_flash_mla_grad_metadata):
+        dispatcher_op = getattr(torch.ops.cann_ops_transformer, "sparse_flash_mla_grad_metadata", None)
+        if dispatcher_op is not None:
+            return dispatcher_op
+
+    return sparse_flash_mla_grad_metadata
+
+
+@lru_cache(maxsize=16)
+def _uses_attention_grad_metadata(device: torch.device) -> bool:
+    """Use backward scheduling metadata only on Ascend 950/A5.
+
+    The A5 backward kernel requires the dedicated metadata plan, while the
+    A2/A3 kernel contract accepts only None for the same argument.
+    """
+    device_name = torch.npu.get_device_name(device)
+    return any(marker in device_name for marker in _A5_DEVICE_MARKERS)
 
 
 def supports_fused_attention_inputs(query: torch.Tensor, ratio: int, window: int, topk: int = 512) -> bool:
@@ -173,7 +270,7 @@ def supports_fused_attention_inputs(query: torch.Tensor, ratio: int, window: int
     """
     if query.device.type != "npu" or query.dtype != torch.bfloat16:
         return False
-    if query.shape[-1] != 512 or window != 128 or ratio not in (0, 1, 2):
+    if query.shape[-1] != 512 or window != 128 or ratio not in (0, 1, 2, 4):
         return False
     if query.shape[1] not in (1, 2, 4, 8, 16, 32, 64, 128) or query.shape[2] == 0:
         return False
@@ -187,7 +284,6 @@ def supports_fused_attention_inputs(query: torch.Tensor, ratio: int, window: int
 def _attention_metadata(
         device: torch.device, batch: int, length: int, heads: int, dim: int,
         raw_length: int, main_length: int, topk: int, ratio: int, residual: int, window: int,
-        backward: bool = False,
 ) -> tuple:
     """Reuse shape metadata across evaluation and gradient-tracked training.
 
@@ -198,17 +294,21 @@ def _attention_metadata(
     # The training backward requires a zero residual tensor even at ratio one;
     # the forward interface instead omits that optional input at ratio one.
     residue = torch.full((batch,), residual, dtype=torch.int32, device=device) if main_length else None
-    metadata_op = _load_attention_grad_metadata_op() if backward else _load_attention_ops()[2]
-    if metadata_op is None:
-        return residue, None
-    metadata = metadata_op(
-        heads, 1, dim, cmp_residual_kv=residue if ratio > 1 else None, batch_size=batch, max_seqlen_q=length,
-        max_seqlen_ori_kv=raw_length, max_seqlen_cmp_kv=main_length, ori_topk=0, cmp_topk=topk,
-        cmp_ratio=ratio, ori_mask_mode=4, cmp_mask_mode=3 if main_length else 0,
-        ori_win_left=window-1, ori_win_right=0,
-        layout_q="BSND", layout_kv="BSND", has_ori_kv=True, has_cmp_kv=bool(main_length),
-    )
-    return residue, metadata
+    _, _, metadata_op = _load_attention_ops()
+    metadata_args = (heads, 1, dim)
+    metadata_kwargs = {
+        "cmp_residual_kv": residue if ratio > 1 else None, "batch_size": batch, "max_seqlen_q": length,
+        "max_seqlen_ori_kv": raw_length, "max_seqlen_cmp_kv": main_length, "ori_topk": 0, "cmp_topk": topk,
+        "cmp_ratio": ratio, "ori_mask_mode": 4,
+        "cmp_mask_mode": 3 if main_length else 0,
+        "ori_win_left": window-1, "ori_win_right": 0,
+        "layout_q": "BSND", "layout_kv": "BSND", "has_ori_kv": True, "has_cmp_kv": bool(main_length),
+    }
+    metadata = metadata_op(*metadata_args, **metadata_kwargs)
+    grad_metadata = None
+    if _uses_attention_grad_metadata(device):
+        grad_metadata = _load_attention_grad_metadata_op()(*metadata_args, **metadata_kwargs)
+    return residue, metadata, grad_metadata
 
 
 class _SparseFlashMla(torch.autograd.Function):
@@ -222,7 +322,7 @@ class _SparseFlashMla(torch.autograd.Function):
     ) -> torch.Tensor:
         """Save the native output and LSE required by the training backward."""
         batch, length, heads, dim = query.shape
-        residue, metadata = _attention_metadata(
+        residue, metadata, grad_metadata = _attention_metadata(
             query.device, batch, length, heads, dim, raw.shape[1], 0 if main is None else main.shape[1],
             0 if indices is None else indices.shape[-1], ratio, residual, window,
         )
@@ -234,28 +334,19 @@ class _SparseFlashMla(torch.autograd.Function):
             query, ori_kv=raw, cmp_kv=main, cmp_sparse_indices=indices, sinks=sinks,
             cmp_residual_kv=residue if ratio > 1 else None, metadata=metadata, return_softmax_lse=True, **options,
         )
-        ctx.save_for_backward(query, raw, main, indices, sinks, residue, output, lse)
+        ctx.save_for_backward(query, raw, main, indices, sinks, residue, output, lse, grad_metadata)
         ctx.options = options
-        ctx.residual = residual
         return output
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
         """Return main-branch gradients without substituting the KL teacher."""
-        query, raw, main, indices, sinks, residue, output, lse = ctx.saved_tensors
+        query, raw, main, indices, sinks, residue, output, lse, grad_metadata = ctx.saved_tensors
         _, attention_grad, _ = _load_attention_ops()
-        options = dict(ctx.options)
-        _, metadata = _attention_metadata(
-            query.device, query.shape[0], query.shape[1], query.shape[2], query.shape[3],
-            raw.shape[1], 0 if main is None else main.shape[1],
-            0 if indices is None else indices.shape[-1], options["cmp_ratio"],
-            ctx.residual, options["ori_win_left"] + 1, backward=True,
-        )
-        if metadata is not None:
-            options["metadata"] = metadata
         grad_query, grad_raw, grad_main, grad_sinks, _, _ = attention_grad(
             query, grad_output.contiguous(), output, lse, ori_kv=raw, cmp_kv=main,
-            cmp_sparse_indices=indices, sinks=sinks, cmp_residual_kv=residue, **options,
+            cmp_sparse_indices=indices, sinks=sinks, cmp_residual_kv=residue,
+            metadata=grad_metadata, **ctx.options,
         )
         return grad_query, grad_raw, grad_main if main is not None else None, None, grad_sinks, None, None, None, None
 
@@ -315,23 +406,28 @@ def _bsnd_sparse_flash_mla(
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
-def _tnd_attention_metadata(plan, device, heads, dim, raw_ranges, ratio, window, has_keys, topk, backward=False):
+def _tnd_attention_metadata(plan, device, heads, dim, raw_ranges, ratio, window, has_keys, topk):
     """Describe independent raw and compressed coordinate systems to SMLA."""
     cu_q, cu_k, residuals, _ = plan.lengths(device)
     raw_lengths = tuple(end-start for start, end in raw_ranges)
     cu_raw = torch.tensor((0, *accumulate(raw_lengths)), device=device, dtype=torch.int32)
-    metadata_op = _load_attention_grad_metadata_op() if backward else _load_attention_ops()[2]
+    _, _, metadata_op = _load_attention_ops()
     options = {"layout_q": "TND", "layout_kv": "TND", "cmp_ratio": ratio, "ori_mask_mode": 4,
                "cmp_mask_mode": 3 if has_keys else 0, "ori_win_left": window-1, "ori_win_right": 0}
-    metadata = None if metadata_op is None else metadata_op(
-        heads, 1, dim, cu_seqlens_q=cu_q, cu_seqlens_ori_kv=cu_raw,
-        cu_seqlens_cmp_kv=cu_k if has_keys else None,
-        cmp_residual_kv=residuals if has_keys and ratio > 1 else None,
-        batch_size=len(plan.segments), max_seqlen_q=max(plan.q_lengths),
-        max_seqlen_ori_kv=max(raw_lengths), max_seqlen_cmp_kv=max(plan.k_lengths) if has_keys else 0,
-        ori_topk=0, cmp_topk=topk, has_ori_kv=True, has_cmp_kv=has_keys, **options,
-    )
-    return cu_q, cu_raw, cu_k if has_keys else None, residuals if has_keys else None, metadata
+    metadata_args = (heads, 1, dim)
+    metadata_kwargs = {
+        "cu_seqlens_q": cu_q, "cu_seqlens_ori_kv": cu_raw,
+        "cu_seqlens_cmp_kv": cu_k if has_keys else None,
+        "cmp_residual_kv": residuals if has_keys and ratio > 1 else None,
+        "batch_size": len(plan.segments), "max_seqlen_q": max(plan.q_lengths),
+        "max_seqlen_ori_kv": max(raw_lengths), "max_seqlen_cmp_kv": max(plan.k_lengths) if has_keys else 0,
+        "ori_topk": 0, "cmp_topk": topk, "has_ori_kv": True, "has_cmp_kv": has_keys, **options,
+    }
+    metadata = metadata_op(*metadata_args, **metadata_kwargs)
+    grad_metadata = None
+    if _uses_attention_grad_metadata(device):
+        grad_metadata = _load_attention_grad_metadata_op()(*metadata_args, **metadata_kwargs)
+    return cu_q, cu_raw, cu_k if has_keys else None, residuals if has_keys else None, metadata, grad_metadata
 
 
 class _SparseFlashMlaTND(torch.autograd.Function):
@@ -344,7 +440,7 @@ class _SparseFlashMlaTND(torch.autograd.Function):
             plan: CSATNDPlan, raw_ranges: tuple,
     ) -> torch.Tensor:
         """Save native output/LSE and independent raw/compressed cumulative lengths."""
-        cu_q, cu_raw, cu_k, residuals, metadata = _tnd_attention_metadata(
+        cu_q, cu_raw, cu_k, residuals, metadata, grad_metadata = _tnd_attention_metadata(
             plan, query.device, query.shape[1], query.shape[2], raw_ranges, ratio, window, main is not None,
             0 if indices is None else indices.shape[-1],
         )
@@ -358,29 +454,20 @@ class _SparseFlashMlaTND(torch.autograd.Function):
             cmp_residual_kv=residuals if ratio > 1 else None, metadata=metadata,
             return_softmax_lse=True, **options,
         )
-        ctx.save_for_backward(query, raw, main, indices, sinks, output, lse, cu_q, cu_raw, cu_k, residuals)
+        ctx.save_for_backward(query, raw, main, indices, sinks, output, lse, cu_q, cu_raw, cu_k, residuals,
+                              grad_metadata)
         ctx.options = options
-        ctx.plan = plan
-        ctx.raw_ranges = raw_ranges
         return output
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
         """Return each physical bank's gradient to its autograd communication owner."""
-        query, raw, main, indices, sinks, output, lse, cu_q, cu_raw, cu_k, residuals = ctx.saved_tensors
+        query, raw, main, indices, sinks, output, lse, cu_q, cu_raw, cu_k, residuals, grad_metadata = ctx.saved_tensors
         _, backward, _ = _load_attention_ops()
-        options = dict(ctx.options)
-        metadata = _tnd_attention_metadata(
-            ctx.plan, query.device, query.shape[1], query.shape[2], ctx.raw_ranges,
-            options["cmp_ratio"], options["ori_win_left"] + 1, main is not None,
-            0 if indices is None else indices.shape[-1], backward=True,
-        )[-1]
-        if metadata is not None:
-            options["metadata"] = metadata
         dq, dr, dm, ds, _, _ = backward(
             query, grad_output.contiguous(), output, lse, ori_kv=raw, cmp_kv=main,
             cmp_sparse_indices=indices, sinks=sinks, cu_seqlens_q=cu_q, cu_seqlens_ori_kv=cu_raw,
-            cu_seqlens_cmp_kv=cu_k, cmp_residual_kv=residuals, **options,
+            cu_seqlens_cmp_kv=cu_k, cmp_residual_kv=residuals, metadata=grad_metadata, **ctx.options,
         )
         return dq, dr, dm if main is not None else None, None, ds, None, None, None, None, None
 
@@ -447,3 +534,92 @@ def sparse_flash_mla(
             output = torch.zeros_like(query.transpose(1, 2))
         plan.restore(part, output)
     return torch.zeros_like(query.transpose(1, 2)) if output is None else output
+
+
+class _IndexedSparseFlashMla(torch.autograd.Function):
+    """Original-token SparseFlashMla mode; its backward sums shared-bank dK and dV."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, query: torch.Tensor, key_value: torch.Tensor, tokens: torch.Tensor,
+        lengths: torch.Tensor, scale: float,
+        sequence_layout: CSATNDPlan | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run absorbed forward with explicit per-query original-token routing."""
+        forward, _, metadata_op = _load_attention_ops()
+        query, key_value = query.contiguous(), key_value.contiguous()
+        batch, length, heads, dim = query.shape
+        active = lengths > 0
+        # Use a harmless visible key for empty rows without modifying caller-owned routes.
+        tokens = torch.cat((torch.where(active, tokens[..., 0], 0).unsqueeze(-1), tokens[..., 1:]), dim=-1)
+        lengths = lengths.clamp_min(1)
+        options = {"ori_topk_length": lengths, "batch_size": batch, "max_seqlen_q": length,
+                   "max_seqlen_ori_kv": key_value.shape[1], "ori_topk": tokens.shape[-1], "cmp_topk": 0,
+                   "cmp_ratio": 1, "ori_mask_mode": 0, "cmp_mask_mode": 0,
+                   "layout_q": "BSND", "layout_kv": "BSND", "has_ori_kv": True, "has_cmp_kv": False}
+        ctx.original_shapes = (query.shape, key_value.shape)
+        if sequence_layout is not None:
+            cu_q, cu_k = sequence_layout.cumulative(query.device, torch.int32)
+            query, key_value = query.squeeze(0), key_value.squeeze(0)
+            tokens, lengths, active = tokens.squeeze(0), lengths.squeeze(0), active.squeeze(0)
+            options.update(ori_topk_length=lengths, batch_size=len(sequence_layout.q_lengths),
+                           max_seqlen_q=max(sequence_layout.q_lengths),
+                           max_seqlen_ori_kv=max(sequence_layout.k_lengths),
+                           layout_q="TND", layout_kv="TND", cu_seqlens_q=cu_q, cu_seqlens_ori_kv=cu_k)
+        ctx.layout = options["layout_q"]
+        sequence_args = {name: value for name, value in options.items()
+                         if name.startswith("cu_seqlens") or name.startswith("layout_")}
+        metadata = metadata_op(heads, 1, dim, **options)
+        grad_metadata = None
+        if _uses_attention_grad_metadata(query.device):
+            grad_metadata = _load_attention_grad_metadata_op()(heads, 1, dim, **options)
+        # The official training kernel requires sinks. exp(-inf)=0 preserves no-sink MLA.
+        sink = torch.full((heads,), float("-inf"), device=query.device, dtype=torch.float32)
+        output, lse = forward(query, sinks=sink, ori_kv=key_value, ori_sparse_indices=tokens,
+                              ori_topk_length=lengths, metadata=metadata, softmax_scale=scale,
+                              ori_mask_mode=0, return_softmax_lse=True, **sequence_args)
+        ctx.save_for_backward(query, key_value, tokens, lengths, output, lse, sink, active, grad_metadata)
+        options.pop("ori_topk_length")
+        ctx.options, ctx.scale = options, scale
+        result_lse = lse.reshape(batch, length, heads).masked_fill(~active.reshape(batch, length, 1), float("-inf"))
+        ctx.mark_non_differentiable(result_lse)
+        return output.masked_fill(~active[..., None], 0).reshape(ctx.original_shapes[0]), result_lse
+
+    @staticmethod
+    @once_differentiable
+    def backward(
+        ctx: Any, grad_output: torch.Tensor, grad_lse: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, ...]:
+        """Propagate output gradients; LSE is a detached teacher statistic."""
+        del grad_lse
+        query, key_value, tokens, lengths, output, lse, sink, active, grad_metadata = ctx.saved_tensors
+        _, backward, _ = _load_attention_ops()
+        gradients = backward(
+            query, grad_output.reshape_as(query).masked_fill(~active[..., None], 0).contiguous(), output, lse,
+            sinks=sink, ori_kv=key_value, ori_sparse_indices=tokens, ori_topk_length=lengths,
+            metadata=grad_metadata, softmax_scale=ctx.scale, cmp_ratio=1, ori_mask_mode=0,
+            cmp_mask_mode=0, layout_q=ctx.layout, layout_kv=ctx.layout,
+            **{name: value for name, value in ctx.options.items() if name.startswith("cu_seqlens")},
+        )
+        return (gradients[0].reshape(ctx.original_shapes[0]), gradients[1].reshape(ctx.original_shapes[1]),
+                None, None, None, None)
+
+
+def indexed_sparse_flash_mla(
+    query: torch.Tensor, key_value: torch.Tensor, indices: torch.Tensor, lengths: torch.Tensor,
+    scale: float, sequence_layout: CSATNDPlan | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run original-token MLA using the same official binding as CSA2.
+
+    Args:
+        query: Absorbed queries [B,Q,H,D].
+        key_value: Shared original-token bank [B,K,1,D].
+        indices: Document-local original-token IDs [B,Q,1,topk].
+        lengths: Valid selected-token counts [B,Q,1].
+        scale: Original model attention scale, before absorption.
+        sequence_layout: Independent cumulative Q/K lengths for packed or CP queries.
+
+    Returns:
+        Attention output and detached per-head LSE for the KL teacher.
+    """
+    return _IndexedSparseFlashMla.apply(query, key_value, indices, lengths, scale, sequence_layout)

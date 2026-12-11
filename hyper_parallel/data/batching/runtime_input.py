@@ -179,7 +179,28 @@ class RuntimeInputContext:
 
 
 class RuntimeInputAdapter(ABC):
-    """Extend a generic batch with model-owned forward inputs."""
+    """Extend a generic batch with model-owned forward inputs.
+
+    Runtimes requesting ``requires_flattened_packed_batch`` receive one
+    contiguous token stream per CP rank. Logical batch size and sampling stay
+    unchanged; document boundaries remain global offsets over the batch.
+    """
+
+    requires_flattened_packed_batch: bool = False
+
+    def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Map model-owned media coordinates before the framework flattens tokens.
+
+        Args:
+            batch: Global batch on the data owner, before CP slicing and transport.
+                Token fields still have their original ``[B, S]`` shape.
+
+        Returns:
+            A new mapping preserving token fields and media order. Adapters may
+            translate media coordinates into the flattened token stream, without
+            changing sample selection, document boundaries or image payloads.
+        """
+        return dict(batch)
 
     def build(
             self,
@@ -355,7 +376,7 @@ class AttentionRuntime(RuntimeInputAdapter):
             (attention_batch_size, seq_length, seq_length),
             dtype=torch.bool,
             device=device,
-        ).tril()
+        ).tril_()
         attention_mask = attention_mask.view(attention_batch_size, 1, seq_length, seq_length)
 
         if self.reset_mask:
@@ -365,9 +386,7 @@ class AttentionRuntime(RuntimeInputAdapter):
 
         sliding_window_mask = None
         if self.sliding_window is not None:
-            positions = torch.arange(seq_length, dtype=torch.int64, device=device)
-            outside_window = positions.unsqueeze(1) - positions.unsqueeze(0) > self.sliding_window
-            sliding_window_mask = attention_mask & ~outside_window.unsqueeze(0).unsqueeze(0)
+            sliding_window_mask = attention_mask.clone().triu_(diagonal=-self.sliding_window)
 
         return attention_mask, sliding_window_mask
 

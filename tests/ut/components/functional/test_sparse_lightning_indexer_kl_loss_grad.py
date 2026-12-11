@@ -22,8 +22,6 @@ from unittest.mock import patch
 import torch
 from torch.utils.checkpoint import DefaultDeviceType
 
-from tests.common.mark_utils import arg_mark
-
 from hyper_parallel.components.functional import lightning_indexer as indexer_ops
 from hyper_parallel.components.functional import sparse_flash_mla as attention_ops
 from hyper_parallel.components.functional import sparse_lightning_indexer_kl_loss_grad as kl_ops
@@ -68,165 +66,8 @@ def _scalar_reference(query, key, weights, attention_query, main_key, indices, s
                        - logits.log_softmax(-1))).sum() * (.7 / (query.shape[0]*query.shape[1]))
 
 
-class TestFP32OutputTeacherScores(unittest.TestCase):
-    """Keep prefix, selected-key and underflow semantics with low-precision operands."""
-
-    @staticmethod
-    def _cpu_bmm(left, right):
-        if left.dtype != torch.bfloat16 or right.dtype != torch.bfloat16:
-            raise AssertionError("Native score operands lost their BF16 representation")
-        return torch.bmm(left.float(), right.float())
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="dryrun", essential_mark="essential")
-    def test_prefix_and_selected_targets_match_reference(self):
-        """Validate the FP32-output BMM teacher path.
-
-        Feature: BF16 operands with FP32 score output.
-        Description: Compare BF16 BMM prefix and selected-key teachers with the FP32 reference.
-        Expectation: Valid outputs match the reference; unsupported requests raise.
-        """
-        for length in (11, 12):
-            torch.manual_seed(927)
-            query = torch.randn(2, 3, length, 8, dtype=torch.bfloat16)
-            key = torch.randn(2, length // 2, 8, dtype=torch.bfloat16)
-            sinks = torch.randn(3)
-            counts = (torch.arange(length) + 1) // 2
-            selected = counts[:, None] - torch.arange(4, 0, -1)[None, :]
-            selected = selected.masked_fill(selected < 0, -1).unsqueeze(0).expand(2, -1, -1)
-            expected = causal_attention_teacher(query, key, selected, sinks, .5, 2, length % 2, 3)
-            with patch.object(kl_ops, "_fp32_output_bmm", self._cpu_bmm):
-                actual = causal_attention_teacher(
-                    query, key, selected, sinks, .5, 2, length % 2, 3, use_fp32_output_bmm=True,
-                )
-            torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-7)
-            self.assertEqual(actual.dtype, torch.float32)
-            self.assertFalse(actual.requires_grad)
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="dryrun", essential_mark="essential")
-    def test_scores_do_not_round_to_bf16(self):
-        """Validate the FP32-output BMM teacher path.
-
-        Feature: BF16 operands with FP32 score output.
-        Description: Use a score that would lose precision if rounded to BF16.
-        Expectation: Valid outputs match the reference; unsupported requests raise.
-        """
-        query = torch.tensor([[[[1., 1.]]]], dtype=torch.bfloat16)
-        selected = torch.tensor([[[[1., .00390625]]]], dtype=torch.bfloat16)
-        with patch.object(kl_ops, "_fp32_output_bmm", self._cpu_bmm):
-            score = kl_ops._selected_fp32_scores(query, selected)
-        torch.testing.assert_close(score, torch.tensor([[[[1.00390625]]]]), atol=0, rtol=0)
-        self.assertEqual(score.bfloat16().item(), 1.)
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="dryrun", essential_mark="essential")
-    def test_underflow_recovery_and_padding_match_reference(self):
-        """Validate the FP32-output BMM teacher path.
-
-        Feature: BF16 operands with FP32 score output.
-        Description: Recover zero student probabilities while retaining invalid-slot masking.
-        Expectation: Valid outputs match the reference; unsupported requests raise.
-        """
-        torch.manual_seed(389)
-        query = torch.randn(1, 4, 2, 8, dtype=torch.bfloat16)
-        key = torch.randn(1, 3, 8, dtype=torch.bfloat16)
-        weights = torch.rand(1, 4, 2)
-        indices = torch.tensor([[[-1, -1], [0, -1], [1, 0], [2, 1]]], dtype=torch.int32)
-        prediction = torch.zeros(1, 4, 2)
-        expected = _stable_prediction_log(prediction, query, key, weights, indices, 2)
-        with patch.object(kl_ops, "_fp32_output_bmm", self._cpu_bmm):
-            actual = _stable_prediction_log(prediction, query, key, weights, indices, 2, True)
-        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-6)
-        torch.testing.assert_close(actual[indices < 0], torch.zeros_like(actual[indices < 0]), atol=0, rtol=0)
-
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="dryrun", essential_mark="essential")
-    def test_fused_bmm_loss_and_gradients_match_scalar_reference(self):
-        """Validate the FP32-output BMM teacher path.
-
-        Feature: BF16 operands with FP32 score output.
-        Description: Compare fused loss and seeded gradients with an independent scalar oracle.
-        Expectation: Valid outputs match the reference; unsupported requests raise.
-        """
-        torch.manual_seed(218)
-        values = [torch.randn(1, 3, 2, 4), torch.randn(1, 3, 4), torch.rand(1, 3, 2)]
-        actual_inputs = [value.to(torch.bfloat16).requires_grad_() for value in values]
-        oracle_inputs = [value.detach().float().requires_grad_() for value in actual_inputs]
-        aq = torch.randn(1, 3, 3, 4, dtype=torch.bfloat16, requires_grad=True)
-        ak = torch.randn(1, 3, 4, dtype=torch.bfloat16, requires_grad=True)
-        sinks = torch.randn(3, requires_grad=True)
-        indices = torch.tensor([[[0, -1, -1], [0, 1, -1], [0, 1, 2]]])
-        expected = _scalar_reference(*oracle_inputs, aq.float(), ak.float(), indices, sinks)
-
-        def _native(query, key, weights, selected, target, **_kwargs):
-            """Use independent autograd for the unavailable native student kernel."""
-            with torch.enable_grad():
-                q, k, w = [value.detach().float().requires_grad_() for value in (query, key, weights)]
-                ids = selected.squeeze(2).long()
-                batch = torch.arange(q.shape[0]).view(-1, 1, 1)
-                chosen = k.squeeze(2)[batch, ids.clamp_min(0)]
-                scores = torch.einsum("bqhd,bqkd->bqhk", q, chosen).relu()
-                logits = (scores * w.unsqueeze(-1)).sum(2).masked_fill(ids < 0, -1e9)
-                logp = logits.log_softmax(-1)
-                target = target.squeeze(2).detach()
-                loss = (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - logp)).sum()
-                grads = torch.autograd.grad(loss, (q, k, w))
-                return (*grads, logp.detach().exp().unsqueeze(2))
-
-        with patch.object(kl_ops, "_fp32_output_bmm", self._cpu_bmm), \
-                patch.object(kl_ops, "_load_kl_ops", return_value=(_native, None)), \
-                patch.object(kl_ops, "_kl_metadata", return_value=({}, None)):
-            actual = _SparseLightningIndexerKLLoss.apply(
-                *actual_inputs, aq, ak, indices, sinks, .5, .7, 2, 1, 0, True,
-            )
-            actual.backward(torch.tensor(.37))
-        expected.backward(torch.tensor(.37))
-        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-7)
-        for value, oracle in zip(actual_inputs, oracle_inputs):
-            torch.testing.assert_close(value.grad, oracle.grad.to(value.dtype), rtol=0, atol=0)
-        self.assertIsNone(aq.grad)
-        self.assertIsNone(ak.grad)
-        self.assertIsNone(sinks.grad)
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="dryrun", essential_mark="essential")
-    def test_native_bmm_rejects_cpu_operands(self):
-        """Validate the FP32-output BMM teacher path.
-
-        Feature: BF16 operands with FP32 score output.
-        Description: Request native BMM with CPU BF16 operands.
-        Expectation: Valid outputs match the reference; unsupported requests raise.
-        """
-        value = torch.ones(1, 2, 2, dtype=torch.bfloat16)
-        with self.assertRaisesRegex(ValueError, "BF16 NPU operands"):
-            kl_ops._fp32_output_bmm(value, value)
-
-
 class TestSparseLightningIndexerKL(unittest.TestCase):
     """Cover padding, repeated keys, head weights, autocast and teacher underflow."""
-
-    def test_bsnd_indexer_residual_is_present_only_for_compression(self):
-        """Native LI and its metadata require no residual when the ratio is one."""
-        self.addCleanup(_bsnd_indexer_metadata.cache_clear)
-        for ratio in (1, 2):
-            with self.subTest(ratio=ratio):
-                _bsnd_indexer_metadata.cache_clear()
-                query = torch.ones(1, 4, 8, 128)
-                key = torch.ones(1, 4 // ratio, 128)
-                weights = torch.ones(1, 4, 8)
-                with patch.object(indexer_ops, "_uses_indexer_metadata", return_value=True), \
-                        patch.object(indexer_ops, "_load_indexer_metadata_op") as metadata_loader, \
-                        patch.object(indexer_ops, "_load_indexer_op") as loader:
-                    loader.return_value.return_value = (torch.zeros(1, 4, 1, 2, dtype=torch.int32), None)
-                    lightning_indexer(query, key, weights, ratio, 2, ((0, 4, 0, 4 // ratio, 0),))
-                for call in (metadata_loader.return_value.call_args, loader.return_value.call_args):
-                    residual = call.kwargs["cmp_residual_k"]
-                    if ratio == 1:
-                        self.assertIsNone(residual)
-                    else:
-                        torch.testing.assert_close(residual, torch.zeros(1, dtype=torch.int32))
 
     def test_attention_cache_supports_inference_then_training(self):
         """A validation forward must not poison residuals saved by later training."""
@@ -241,14 +82,21 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
 
         def _backward(query, grad, *_args, **kwargs):
             del query
+            torch.testing.assert_close(kwargs["metadata"], torch.ones(1, dtype=torch.int32))
             return (grad, torch.zeros_like(kwargs["ori_kv"]), torch.zeros_like(kwargs["cmp_kv"]),
                     torch.zeros_like(kwargs["sinks"]), None, None)
 
         operators = (_forward, _backward, _metadata)
         _attention_metadata.cache_clear()
         self.addCleanup(_attention_metadata.cache_clear)
-        with patch.object(attention_ops, "_load_attention_ops", return_value=operators), \
-                patch.object(attention_ops, "_load_attention_grad_metadata_op", return_value=None):
+        with (
+            patch.object(attention_ops, "_load_attention_ops", return_value=operators),
+            patch.object(attention_ops, "_uses_attention_grad_metadata", return_value=True),
+            patch.object(
+                attention_ops, "_load_attention_grad_metadata_op",
+                return_value=lambda *_args, **_kwargs: torch.ones(1, dtype=torch.int32),
+            ) as grad_metadata_loader,
+        ):
             for ratio in (1, 2):
                 query = torch.ones(1, 2, 1, 3, requires_grad=True)
                 raw = torch.ones_like(query)
@@ -260,7 +108,101 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                 actual = _SparseFlashMla.apply(query, raw, main, indices, sinks, 1., ratio, 0, 128)
                 actual.sum().backward()
                 torch.testing.assert_close(query.grad, torch.ones_like(query))
+        grad_metadata_loader.assert_called()
         self.assertEqual(metadata_modes, [False, False])
+
+    def test_original_token_attention_reuses_metadata_and_masks_empty_rows(self):
+        """Original-token BSND/TND use the same A5 backward, without modifying routes."""
+        def forward(query, **kwargs):
+            self.assertIsNone(kwargs.get("cmp_kv"))
+            return query.clone(), query.new_zeros(query.shape[:-1])
+
+        def backward(query, grad, output, lse, **kwargs):
+            del query, output, lse
+            torch.testing.assert_close(kwargs["metadata"], torch.ones(1, dtype=torch.int32))
+            return grad, torch.zeros_like(kwargs["ori_kv"]), None, torch.zeros_like(kwargs["sinks"]), None, None
+
+        metadata = unittest.mock.Mock(return_value=torch.zeros(1, dtype=torch.int32))
+        for layout in (None, attention_ops.causal_prefix_plan((1, 1), (2, 2))):
+            with (
+                self.subTest(layout=layout),
+                patch.object(attention_ops, "_load_attention_ops", return_value=(forward, backward, metadata)),
+                patch.object(attention_ops, "_uses_attention_grad_metadata", return_value=True),
+                patch.object(attention_ops, "_load_attention_grad_metadata_op", return_value=metadata),
+            ):
+                metadata.side_effect = [torch.zeros(1, dtype=torch.int32), torch.ones(1, dtype=torch.int32)]
+                query = torch.ones(1, 2, 2, 3, requires_grad=True)
+                key = torch.ones(1, 4, 1, 3, requires_grad=True)
+                indices = torch.tensor([[[[-1, -1]], [[0, -1]]]], dtype=torch.int32)
+                original = indices.clone()
+                lengths = torch.tensor([[[0], [1]]], dtype=torch.int32)
+                output, lse = attention_ops.indexed_sparse_flash_mla(query, key, indices, lengths, .5, layout)
+                self.assertFalse(lse.requires_grad)
+                self.assertTrue(lse[:, 0].isneginf().all())
+                torch.testing.assert_close(indices, original)
+                torch.testing.assert_close(output[:, 0], torch.zeros_like(output[:, 0]))
+                output.sum().backward()
+                torch.testing.assert_close(query.grad[:, 0], torch.zeros_like(query.grad[:, 0]))
+                torch.testing.assert_close(query.grad[:, 1], torch.ones_like(query.grad[:, 1]))
+                self.assertEqual(metadata.call_args.kwargs["max_seqlen_ori_kv"], 4 if layout is None else 2)
+                metadata.reset_mock()
+
+    def test_attention_grad_metadata_is_enabled_only_on_a5(self):
+        """Select the backward planner from the SoC generation, not quantization."""
+        self.addCleanup(attention_ops._uses_attention_grad_metadata.cache_clear)
+        cases = (
+            ("Ascend950PR", True),
+            ("Ascend950DT", True),
+            ("Ascend910_9599", True),
+            ("Ascend910B", False),
+            ("Ascend910_93", False),
+        )
+        for device_name, expected in cases:
+            with self.subTest(device_name=device_name):
+                attention_ops._uses_attention_grad_metadata.cache_clear()
+                with patch.object(attention_ops.torch, "npu", create=True) as npu:
+                    npu.get_device_name.return_value = device_name
+                    actual = attention_ops._uses_attention_grad_metadata(torch.device("cpu"))
+                self.assertEqual(actual, expected)
+
+    def test_attention_grad_metadata_matches_device_contract(self):
+        """A2/A3 omit backward metadata while A5 builds it for BSND and TND."""
+        metadata = torch.zeros(1, dtype=torch.int32)
+        grad_metadata = torch.ones(1, dtype=torch.int32)
+        plan = csa_tnd_plan(((0, 2, 0, 1, 0),), 2)
+        self.assertIsNotNone(plan)
+        for cached in (_attention_metadata, attention_ops._tnd_attention_metadata):
+            self.addCleanup(cached.cache_clear)
+
+        for uses_grad_metadata in (False, True):
+            with self.subTest(uses_grad_metadata=uses_grad_metadata):
+                for cached in (_attention_metadata, attention_ops._tnd_attention_metadata):
+                    cached.cache_clear()
+                with (
+                    patch.object(
+                        attention_ops, "_load_attention_ops",
+                        return_value=(None, None, lambda *_args, **_kwargs: metadata),
+                    ),
+                    patch.object(
+                        attention_ops, "_uses_attention_grad_metadata", return_value=uses_grad_metadata,
+                    ),
+                    patch.object(
+                        attention_ops, "_load_attention_grad_metadata_op",
+                        return_value=lambda *_args, **_kwargs: grad_metadata,
+                    ) as grad_metadata_loader,
+                ):
+                    bsnd = _attention_metadata(torch.device("cpu"), 1, 2, 1, 3, 2, 1, 1, 2, 0, 128)
+                    tnd = attention_ops._tnd_attention_metadata(
+                        plan, torch.device("cpu"), 1, 3, ((0, 2),), 2, 128, True, 1,
+                    )
+                if uses_grad_metadata:
+                    torch.testing.assert_close(bsnd[-1], grad_metadata)
+                    torch.testing.assert_close(tnd[-1], grad_metadata)
+                    self.assertEqual(grad_metadata_loader.call_count, 2)
+                else:
+                    self.assertIsNone(bsnd[-1])
+                    self.assertIsNone(tnd[-1])
+                    grad_metadata_loader.assert_not_called()
 
     def test_indexer_metadata_cache_reuses_only_matching_shapes(self):
         """Reuse BSND plans across inference/training; invalidate changed causal prefixes."""
@@ -308,7 +250,14 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
         raw = torch.ones(1, 1, 132, 512, dtype=torch.bfloat16)
         main = torch.ones(1, 66, 512, dtype=torch.bfloat16)
         segments = ((0, 2, 0, 65, 0), (2, 4, 65, 66, 0))
-        with patch.object(attention_ops, "_load_attention_ops", return_value=(_forward, None, _metadata)):
+        with (
+            patch.object(attention_ops, "_load_attention_ops", return_value=(_forward, None, _metadata)),
+            patch.object(attention_ops, "_uses_attention_grad_metadata", return_value=True),
+            patch.object(
+                attention_ops, "_load_attention_grad_metadata_op",
+                return_value=lambda *_args, **_kwargs: torch.ones(1, dtype=torch.int32),
+            ) as grad_metadata_loader,
+        ):
             for width in (4, 64, 512):
                 indices = torch.full((1, 4, width), -1, dtype=torch.int32)
                 indices[:, :2, :min(width, 64)] = torch.arange(min(width, 64))
@@ -317,7 +266,55 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                     attention_ops.sparse_flash_mla(
                         query, raw, main, indices, torch.zeros(8), 512**-.5, 2, 128, 128, document_segments,
                     )
+        grad_metadata_loader.assert_called()
         self.assertEqual(widths, [4, 4, 64, 64, 512, 512])
+
+    def test_swa_only_attention_disables_compressed_mask(self):
+        """BSND and packed TND must pass the native no-Main-KV mask contract."""
+        metadata_modes = []
+        forward_modes = []
+        backward_modes = []
+
+        def _metadata(*_args, **kwargs):
+            metadata_modes.append(kwargs["cmp_mask_mode"])
+            return torch.zeros(1, dtype=torch.int32)
+
+        def _forward(query, **kwargs):
+            forward_modes.append(kwargs["cmp_mask_mode"])
+            self.assertIsNone(kwargs.get("cmp_kv"))
+            return query.clone(), torch.zeros(query.shape[:-1])
+
+        def _backward(query, grad, *_args, **kwargs):
+            del query
+            backward_modes.append(kwargs["cmp_mask_mode"])
+            self.assertIsNone(kwargs.get("cmp_kv"))
+            torch.testing.assert_close(kwargs["metadata"], torch.ones(1, dtype=torch.int32))
+            return grad, torch.zeros_like(kwargs["ori_kv"]), None, torch.zeros_like(kwargs["sinks"]), None, None
+
+        for cached in (_attention_metadata, attention_ops._tnd_attention_metadata):
+            cached.cache_clear()
+            self.addCleanup(cached.cache_clear)
+        query = torch.ones(1, 8, 4, 512, dtype=torch.bfloat16, requires_grad=True)
+        raw = torch.ones(1, 1, 4, 512, dtype=torch.bfloat16)
+        sinks = torch.zeros(8)
+        segments = (((0, 4, 0, 0, 0),), ((0, 2, 0, 0, 0), (2, 4, 0, 0, 0)))
+        with (
+            patch.object(attention_ops, "_load_attention_ops", return_value=(_forward, _backward, _metadata)),
+            patch.object(attention_ops, "_uses_attention_grad_metadata", return_value=True),
+            patch.object(
+                attention_ops, "_load_attention_grad_metadata_op",
+                return_value=lambda *_args, **_kwargs: torch.ones(1, dtype=torch.int32),
+            ) as grad_metadata_loader,
+        ):
+            for document_segments in segments:
+                output = attention_ops.sparse_flash_mla(
+                    query, raw, None, None, sinks, 512**-.5, 0, 128, 0, document_segments,
+                )
+                output.sum().backward()
+        grad_metadata_loader.assert_called()
+        self.assertEqual(metadata_modes, [0, 0])
+        self.assertEqual(forward_modes, [0, 0])
+        self.assertEqual(backward_modes, [0, 0])
 
     def test_underflow_recovery_ignores_invalid_slots_and_empty_rows(self):
         """Only valid zero probabilities need stable recomputation."""
@@ -534,6 +531,37 @@ class TestBoundedIndexerTemporaries(unittest.TestCase):
 
 class TestSparseLightningIndexerKLInterface(unittest.TestCase):
     """Keep probability recovery compatible with strict selective recomputation."""
+
+    def test_attention_grad_metadata_loader_reports_missing_entry(self):
+        """Missing A5 metadata bindings retain the import cause and setup guidance."""
+        loader = attention_ops._load_attention_grad_metadata_op
+        self.addCleanup(loader.cache_clear)
+        for module in (None, ModuleType("cann_ops_transformer")):
+            loader.cache_clear()
+            with self.subTest(module=module), patch.dict(sys.modules, {"cann_ops_transformer": module}):
+                with self.assertRaisesRegex(RuntimeError, "Ascend 950/A5 requires") as error:
+                    loader()
+                self.assertIsInstance(error.exception.__cause__, ImportError)
+                self.assertIn("hyper_parallel/components/functional/README.md", str(error.exception))
+
+    def test_attention_grad_metadata_loader_prefers_registered_dispatcher(self):
+        """Use the registered op when available, otherwise preserve the package binding."""
+        loader = attention_ops._load_attention_grad_metadata_op
+        self.addCleanup(loader.cache_clear)
+        module = ModuleType("cann_ops_transformer")
+        package_entry = unittest.mock.Mock()
+        module.sparse_flash_mla_grad_metadata = package_entry
+        for dispatcher in (None, lambda: None):
+            loader.cache_clear()
+            with (
+                self.subTest(dispatcher_available=dispatcher is not None),
+                patch.dict(sys.modules, {"cann_ops_transformer": module}),
+                patch.object(torch.ops.cann_ops_transformer, "sparse_flash_mla_grad_metadata",
+                             dispatcher, create=True),
+            ):
+                expected = dispatcher if dispatcher is not None else package_entry
+                self.assertIs(loader(), expected)
+                self.assertIs(loader(), expected)
 
     def test_underflow_recovery_preserves_selective_checkpoint_cache(self):
         """Recover underflowed probabilities during strict SAC replay."""

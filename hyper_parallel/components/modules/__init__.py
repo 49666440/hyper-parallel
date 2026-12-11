@@ -28,6 +28,13 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.common.attention_residual import (
         AttentionResidual, AttentionResidualModule,
     )
+    from hyper_parallel.components.modules.common.gated_residual import (
+        GatedResidual, GatedResidualModule,
+    )
+    from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_indexer import KPoolIndexer
+    from hyper_parallel.components.modules.attention.qwen_sparse_attention.qsa_indexer import QSAIndexer
+    from hyper_parallel.components.modules.attention.kpool_sparse_attention import KPoolSparseAttention
+    from hyper_parallel.components.modules.attention.qwen_sparse_attention import QwenSparseAttention
     from hyper_parallel.components.modules.attention.multi_latent_attention import (
         MultiLatentAttention, MultiLatentAttentionModule,
     )
@@ -53,16 +60,21 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNorm, RMSNorm
     from hyper_parallel.components.modules.moe.shared_expert import SharedExpert
     from hyper_parallel.components.modules.common.causal_lm_head import CausalLMHead, CausalLMHeadModule
-    from hyper_parallel.components.modules.common.situ_mlp import SiTUMLP, SiTUMLPModule
-    from hyper_parallel.components.modules.mlp import SwiGLUMLP, SwiGLUMLPModule
+    from hyper_parallel.components.modules.mlp import MLP, SiTUMLPModule, SwiGLUMLPModule
 
 _EXPORT_TO_MODULE = {
     "AttentionResidual": "common.attention_residual",
     "AttentionResidualModule": "common.attention_residual",
+    "GatedResidual": "common.gated_residual",
+    "GatedResidualModule": "common.gated_residual",
     "CausalLMHead": "common.causal_lm_head",
     "CausalLMHeadModule": "common.causal_lm_head",
-    "SiTUMLP": "common.situ_mlp",
-    "SiTUMLPModule": "common.situ_mlp",
+    "MLP": "mlp",
+    "SiTUMLPModule": "mlp",
+    "KPoolIndexer": "attention.kpool_sparse_attention.kpool_indexer",
+    "KPoolSparseAttention": "attention.kpool_sparse_attention",
+    "QSAIndexer": "attention.qwen_sparse_attention.qsa_indexer",
+    "QwenSparseAttention": "attention.qwen_sparse_attention",
     "CompressedSparseAttention2": "attention.compressed_sparse_attention2",
     "Gate": "moe.router",
     "GateModule": "moe.router",
@@ -79,12 +91,9 @@ _EXPORT_TO_MODULE = {
     "MHCPost": "mhc",
     "PipelinedMhc": "mhc",
     "SwiGLUMLPModule": "mlp",
-    "SwiGLUMLP": "mlp",
     "SharedExpertModule": "moe.shared_expert",
     "SharedExpert": "moe.shared_expert",
     "RMSNormModule": "common.rms_norm",
-    "NativeRMSNormModule": "common.rms_norm",
-    "NativeOffsetRMSNormModule": "common.rms_norm",
     "RMSNorm": "common.rms_norm",
     "OffsetRMSNormModule": "common.rms_norm",
     "OffsetRMSNorm": "common.rms_norm",

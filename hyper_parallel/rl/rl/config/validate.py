@@ -33,10 +33,24 @@ from rl.weight_sync.config import resolve_weight_sync_config
 from rl.unified_execution.contract import validate_unified_config
 from rl.unified_execution.execution_plan import pik_row_options
 from rl.config.schema import (
-    AsyncTrainingConfig, ColocateAsyncConfig, _EXPECTED_TOP_LEVEL, _HCCL_MAX_PORT, _HCCL_MIN_PORT,
-    _async_integer, _normalize_dtype_name, _optimizer_fp32_main_params, _positive_integer,
-    _require_async, _trainer_topology, _trainer_world_size, build_model_registration,
-    optional_mapping, required_mapping, router_replay_mode, uses_colocated_vllm,
+    AsyncTrainingConfig,
+    ColocateAsyncConfig,
+    _EXPECTED_TOP_LEVEL,
+    _HCCL_MAX_PORT,
+    _HCCL_MIN_PORT,
+    _async_integer,
+    _normalize_dtype_name,
+    _optimizer_fp32_main_params,
+    _positive_integer,
+    _require_async,
+    _trainer_topology,
+    _trainer_world_size,
+    build_model_registration,
+    optional_mapping,
+    required_mapping,
+    resolve_activation_checkpoint_config,
+    router_replay_mode,
+    uses_colocated_vllm,
 )
 
 
@@ -562,8 +576,8 @@ def _validate_codex_agentic(agentic: Mapping[str, Any]) -> None:
     reward = codex.get("reward_callable")
     if not isinstance(reward, str) or reward.count(":") != 1 or not all(reward.split(":")):
         raise ValueError("agentic.codex.reward_callable must use module:function syntax")
-    if not isinstance(codex.get("admin_auth", False), bool):
-        raise ValueError("agentic.codex.admin_auth must be a boolean")
+    if codex.get("admin_auth", True) is not True:
+        raise ValueError("agentic.codex.admin_auth must be true")
     if codex["version"] != "0.152.1":
         raise ValueError("The Codex runner protocol is validated only for codex-cli 0.152.1")
     _validate_gateway_config(codex, "agentic.codex")
@@ -870,6 +884,7 @@ def _validate_accelerator_options(
     if "plan_overrides" not in train or not isinstance(train["plan_overrides"], list):
         raise ValueError("train.plan_overrides must explicitly declare a list of HP rules")
 
+
 def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     """Validate Hyper-RL configuration before distributed startup."""
     validate_unified_config(config)
@@ -892,6 +907,7 @@ def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     if train.get("model_init_cpu_threads") is not None:
         _positive_integer(train, "model_init_cpu_threads", "train")
     accelerator = required_mapping(train, "accelerator")
+    resolve_activation_checkpoint_config(accelerator)
     _validate_training_residency(config, algorithm)
     _validate_accelerator_options(train, accelerator, config, algorithm)
     _validate_training_optimizer(train, rollout, model, algorithm)

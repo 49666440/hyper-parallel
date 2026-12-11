@@ -28,18 +28,35 @@ from hyper_parallel.components.quantization.functional.mxfp8_gmm_func import MXF
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 
 
+class PreparedWeight(torch.autograd.Function):
+    """Prepare existing identity-test payloads before entering the compute function."""
+
+    @staticmethod
+    def forward(ctx: Any, weight: torch.Tensor, quantizer: Any) -> torch.Tensor:
+        """Keep preparation outside the projection under test."""
+        del ctx
+        return quantizer.quantize(weight, rowwise=True, colwise=True)
+
+    @staticmethod
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Pass the floating weight gradient to the test's leaf parameter."""
+        del ctx
+        return gradient, None
+
+
 def npu_quant_grouped_linear(inputs: torch.Tensor, weight: torch.Tensor,
                              group_list: torch.Tensor, quantizer: MXFP8Quantizer,
                              *, group_list_type: int = 1) -> torch.Tensor:
     """Run the MXFP8 grouped-linear strategy through the shared autograd bridge."""
     strategy = MXFP8GroupedLinear(quantizer)
-    return _GroupedLinearFunction.apply(inputs, weight, group_list, strategy, group_list_type)
+    return _GroupedLinearFunction.apply(
+        inputs, PreparedWeight.apply(weight, quantizer), group_list, strategy, group_list_type)
 
 
 def mxfp8_linear(inputs: torch.Tensor, weight: torch.Tensor,
                  quantizer: MXFP8Quantizer) -> torch.Tensor:
     """Run Dense projection through the current shared autograd bridge."""
-    return _LinearFunction.apply(inputs, weight, MXFP8LinearStrategy(quantizer))
+    return _LinearFunction.apply(inputs, PreparedWeight.apply(weight, quantizer), MXFP8LinearStrategy(quantizer))
 
 
 class IdentityMXOps:
@@ -132,7 +149,8 @@ class MXFP8MemoryTests(unittest.TestCase):
         saved = y.grad_fn.saved_tensors
         operands = saved[1:]
         self.assertEqual(any(t is not None for t in operands[:4]), needs[1] and not empty)
-        self.assertEqual(any(t is not None for t in operands[4:]), needs[0] and not empty)
+        self.assertLessEqual(len(operands), 4)
+        self.assertTrue(y.grad_fn.weight_refs)
         self.assertLessEqual({type(t) for t in operands if t is not None}, {torch.Tensor})
         self.assertEqual(saved[0] is not None, grouped)
         refs = [weakref.ref(t) for t in operands if t is not None]
@@ -176,11 +194,7 @@ class MXFP8MemoryTests(unittest.TestCase):
         Expectation: Outputs and requested gradients agree, including frozen weights.
         """
         for grouped in (False, True):
-            # Grouped dgrad requires the colwise weight view, so grouped
-            # weight-frozen runs are rejected by the quantizer by design.
-            needs_cases = ((True, True), (True, False), (False, True)) if not grouped \
-                else ((True, True), (False, True))
-            for needs in needs_cases:
+            for needs in ((True, True), (True, False), (False, True)):
                 with self.subTest(grouped=grouped, needs=needs):
                     x, w, actual, groups = self.projection(grouped, needs)
                     if grouped:
@@ -196,6 +210,110 @@ class MXFP8MemoryTests(unittest.TestCase):
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                     for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                         torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+    def test_zero_copy_hf_weight_orientation_and_fused_memory_release(self) -> None:
+        """
+        Feature: Zero-copy HuggingFace [E, O, K] weight quantization and fused directional release.
+        Description: Inspect shapes passed to quantizer and saved buffers in unfused and fused MXFP8 paths.
+        Expectation: Quantizer receives [E, O, K] directly; forward row views are freed before backward.
+        """
+        from torch.nn import functional as F  # pylint: disable=import-outside-toplevel
+        from hyper_parallel.components.quantization.functional.mxfp8_fused_grouped_swiglu import (  # pylint: disable=import-outside-toplevel
+            fused_grouped_swiglu,
+        )
+
+        class _RecordingMXOps:
+            """Record input tensor shapes entering MXFP8 quantization while delegating matmuls."""
+
+            quant_matmul = staticmethod(IdentityMXOps.quant_matmul)
+            quant_grouped_matmul = staticmethod(IdentityMXOps.quant_grouped_matmul)
+
+            def __init__(self) -> None:
+                self.quant_shapes: list[tuple[int, ...]] = []
+
+            def dynamic_mx_quant(self, tensor: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor, ...]:
+                """Record shape for single-axis quantization."""
+                self.quant_shapes.append(tuple(tensor.shape))
+                return IdentityMXOps.dynamic_mx_quant(tensor, **kwargs)
+
+            def dynamic_mx_quant_dual_axis(self, tensor: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor, ...]:
+                """Record shape for dual-axis quantization."""
+                self.quant_shapes.append(tuple(tensor.shape))
+                return IdentityMXOps.dynamic_mx_quant_dual_axis(tensor, **kwargs)
+
+            def grouped_dynamic_mx_quant(
+                self, tensor: torch.Tensor, group_list: torch.Tensor, **kwargs: Any,
+            ) -> tuple[torch.Tensor, ...]:
+                """Record shape for grouped quantization."""
+                del group_list
+                return self.dynamic_mx_quant(tensor, **kwargs)
+
+            @staticmethod
+            def swiglu_mx_quant_dual_axis(projected: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor, ...]:
+                """Differentiable reference forward dual-axis SwiGLU stub."""
+                del kwargs
+                gate, up = projected.detach().float().chunk(2, dim=-1)
+                act = (F.silu(gate) * up).to(projected.dtype)
+                ones = torch.ones_like(act)
+                return act.clone(), ones.clone(), act.clone(), ones.clone()
+
+            @staticmethod
+            def swiglu_backward_mx_quant_dual_axis(
+                projected: torch.Tensor, gradient: torch.Tensor, **kwargs: Any,
+            ) -> tuple[torch.Tensor, ...]:
+                """Differentiable reference backward dual-axis SwiGLU stub."""
+                del kwargs
+                with torch.enable_grad():
+                    proj = projected.detach().float().requires_grad_(True)
+                    gate, up = proj.chunk(2, dim=-1)
+                    (dproj,) = torch.autograd.grad((F.silu(gate) * up).to(projected.dtype), proj, gradient)
+                out = dproj.to(projected.dtype)
+                ones = torch.ones_like(out)
+                return out.clone(), ones.clone(), out.clone(), ones.clone()
+
+        ops = _RecordingMXOps()
+        quantizer = MXFP8Quantizer(npu_ops=ops)
+        x = torch.randn(5, 4, dtype=torch.bfloat16, requires_grad=True)
+        gate_up = torch.randn(2, 12, 4, dtype=torch.bfloat16, requires_grad=True)
+        down = torch.randn(2, 4, 6, dtype=torch.bfloat16, requires_grad=True)
+        counts = torch.tensor([2, 3], dtype=torch.int64)
+
+        unfused_fc1 = npu_quant_grouped_linear(x, gate_up, counts, quantizer)
+        self.assertIn((2, 12, 4), ops.quant_shapes)
+        self.assertNotIn((2, 4, 12), ops.quant_shapes)
+        unfused_gate, unfused_up = unfused_fc1.float().chunk(2, dim=-1)
+        unfused_act = (F.silu(unfused_gate) * unfused_up).to(x.dtype)
+        unfused_out = npu_quant_grouped_linear(unfused_act, down, counts, quantizer)
+
+        ops.quant_shapes.clear()
+        x_f = x.detach().clone().requires_grad_(True)
+        g_f = gate_up.detach().clone().requires_grad_(True)
+        d_f = down.detach().clone().requires_grad_(True)
+        fused_out = fused_grouped_swiglu(
+            x_f, PreparedWeight.apply(g_f, quantizer), PreparedWeight.apply(d_f, quantizer), counts, quantizer)
+        self.assertIn((2, 12, 4), ops.quant_shapes)
+        self.assertIn((2, 4, 6), ops.quant_shapes)
+        self.assertNotIn((2, 4, 12), ops.quant_shapes)
+        self.assertNotIn((2, 6, 4), ops.quant_shapes)
+
+        # Only activation payloads are saved; weights remain referenced for FSDP refresh.
+        saved = fused_out.grad_fn.saved_tensors
+        operand_buffers = saved[2:]
+        self.assertEqual(len(fused_out.grad_fn.weight_refs), 2)
+        for idx in range(2):
+            row_data, row_scale, col_data, col_scale = operand_buffers[4 * idx:4 * idx + 4]
+            self.assertIsNone(row_data)
+            self.assertIsNone(row_scale)
+            self.assertIsNotNone(col_data)
+            self.assertIsNotNone(col_scale)
+
+        torch.testing.assert_close(fused_out, unfused_out, rtol=0, atol=0)
+        dy = torch.randn_like(fused_out)
+        grads_u = torch.autograd.grad(unfused_out, (x, gate_up, down), dy)
+        grads_f = torch.autograd.grad(fused_out, (x_f, g_f, d_f), dy)
+        for gu, gf in zip(grads_u, grads_f):
+            self.assertTrue(gf.is_contiguous())
+            torch.testing.assert_close(gf, gu, rtol=0, atol=0)
 
 
 if __name__ == '__main__':

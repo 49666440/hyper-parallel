@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Training-loop, debug, profiler, and remote-logging configuration sections."""
+"""Training-loop, memory, integration, and profiler configuration sections."""
 
 from dataclasses import dataclass, field
 from typing import Literal, Optional
@@ -51,15 +51,6 @@ class TrainingConfig:
     logging_steps: int = 1
     defer_microbatch_metrics: bool = False
     """Batch detached microbatch logging scalars for host reads after optimizer updates."""
-    log_tflops: bool = False
-    """Publish analytical per-device model FLOPs throughput.
-
-    When enabled, the environment meter adds
-    ``performance/tflops_per_device`` (TFLOP/s, cluster average per device)
-    to each step's metrics. The estimate charges every model-input token,
-    including prompt tokens masked out of the loss, and accumulates causal
-    attention over the real sequence boundaries.
-    """
     low_precision: LowPrecisionConfig = field(default_factory=LowPrecisionConfig)
 
     def __post_init__(self) -> None:
@@ -80,11 +71,8 @@ class TrainingConfig:
 
 @dataclass
 class DebugConfig:
-    """Debug parameters exposed by the initial YAML schema."""
+    """Independent Trainer-side FSDP runtime diagnostics."""
 
-    check_dataset: Optional[Literal["debug", "info", "warn"]] = None
-    log_first_rendered_template: bool = False
-    check_nan_inf: bool = False
     check_fsdp_runtime: bool = False
 
 
@@ -130,15 +118,6 @@ class MemoryConfig:
     dump_ranks: list[int] = field(default_factory=lambda: [0])
     stacks: Literal["python", "all"] = "all"
     mem_info: bool = False
-
-
-@dataclass
-class WandbConfig:
-    """WandB remote-logging parameters (03 §4.2.5: read by build_callback_manager)."""
-
-    enabled: bool = False
-    project: str = ""
-    entity: Optional[str] = None
 
 
 @dataclass

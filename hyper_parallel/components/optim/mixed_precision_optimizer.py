@@ -14,6 +14,13 @@
 # ============================================================================
 """Megatron-aligned fp32 main-parameter optimizer composition."""
 
+__all__ = [
+    "FP32_MAIN_PARAM_STATE_KEY",
+    "Float16OptimizerWithFloat16Params",
+    "MIXED_PRECISION_OPTIMIZER_STATE_KEY",
+    "MixedPrecisionOptimizer",
+]
+
 import logging
 from typing import Any, Optional
 
@@ -26,6 +33,7 @@ from hyper_parallel.core.optimizer.dtensor_compat import (
     to_local_if_dtensor,
 )
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.fully_shard.extension import is_fsdp_local_tensor_extension
 
 
 MIXED_PRECISION_OPTIMIZER_STATE_KEY = "_mixed_precision_optimizer"
@@ -283,6 +291,8 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                 self.fp32_from_float16_groups,
         ):
             for model_param, main_param in zip(model_group, main_group):
+                if is_fsdp_local_tensor_extension(to_local_if_dtensor(model_param)):
+                    continue
                 _copy_tensor(main_param, model_param)
 
     def prepare_grads(self) -> None:
@@ -405,11 +415,4 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         with torch.no_grad():
             for parameter_fqn, main_param in self._main_param_by_fqn.items():
                 _copy_tensor(main_param, checkpoint_main_params[parameter_fqn])
-
-
-__all__ = [
-    "FP32_MAIN_PARAM_STATE_KEY",
-    "Float16OptimizerWithFloat16Params",
-    "MIXED_PRECISION_OPTIMIZER_STATE_KEY",
-    "MixedPrecisionOptimizer",
-]
+        self._copy_main_params_to_model_params()

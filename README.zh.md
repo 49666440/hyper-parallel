@@ -2,7 +2,11 @@
 <!-- The branded README header and QR images use HTML for layout and sizing. -->
 
 <div align="center">
-  <img src="docs/images/hyperparallel-logo.png" alt="HyperParallel Logo" title="HyperParallel logo" width="50%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hyperparallel-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hyperparallel-light.svg">
+    <img src="docs/images/hyperparallel-light.svg" alt="HyperParallel" width="50%">
+  </picture>
 
 [![WeChat 微信交流群](https://img.shields.io/badge/WeChat-64A519?style=flat&logo=wechat&logoColor=07C160)](#parallel-training-system-sig)
 [![小红书 HyperParallel（小红书号：hyperparallel）](https://img.shields.io/badge/%E5%B0%8F%E7%BA%A2%E4%B9%A6-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#xiaohongshu-qrcode)
@@ -105,7 +109,7 @@ torchrun --standalone --nproc_per_node=8 \
 
 字段定义与解析规则见 [训练配置与组件](hyper_parallel/models/README.zh.md)。
 
-KDA/GDN 的 Ascend C 后端使用官方 fla-npu `26.10.0+feature` release。
+KDA/GDN 的 Triton 后端使用官方 FLA `v0.6.0` release；Ascend C 后端使用官方 fla-npu `26.10.0+feature` release。
 安装与运行时要求见 [后端说明](hyper_parallel/components/functional/README.md#linear-attention-backends)，
 并行组合与重计算配置见 [线性注意力 CP 指南](docs/guide/linear_attention_tnd_cp.md)。
 
@@ -186,6 +190,26 @@ HyperParallel 采用语义化版本，计划每月发布一个 Beta 版、每季
 
 - [鹏城实验室（Pengcheng Laboratory）](https://www.pcl.ac.cn/)
 - [LlamaFactory](https://github.com/hiyouga/LlamaFactory)
+
+---
+
+## 引用
+
+如果您在研究中使用了 HyperParallel，请引用 [HyperParallel-FSDP 论文](https://arxiv.org/pdf/2609.21594)。
+
+```bibtex
+@misc{sun2026hyperparallelfsdptopologyawarefullysharded,
+  title = {{HyperParallel-FSDP}: Topology-Aware Fully Sharded Training with Layout-Driven {Muon} on {Ascend SuperPods}},
+  author = {Mo Sun and Yifan Yao and Yanwei Liu and Luobin Liu and Zhenzhang Yang and
+            Kaisheng Wang and Xiangyu Meng and Chen Li and Xizheng Pang and Huilan Li and
+            Xinglei Xu and Yushi Cui and Xinyao Lin and Kaiqi Chen and Jie Zhang and Zeke Wang and Teng Su},
+  year = {2026},
+  eprint = {2609.21594},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.DC},
+  url = {https://arxiv.org/abs/2609.21594}
+}
+```
 
 ---
 

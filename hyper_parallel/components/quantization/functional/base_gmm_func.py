@@ -38,17 +38,18 @@ from hyper_parallel.components.quantization.config import (
 from hyper_parallel.components.quantization.functional._saved_quantized import (
     restore_quantized_operands,
     save_quantized_operands,
+    save_weight_references,
 )
+
 
 class GroupedLinear(ABC):
     """Own the common grouped-linear flow and expose format-specific hooks.
 
-    The weight contract is fixed to the DeepSeek-V3 live layout
-    ``[E, O, K]`` (contracting ``K`` at ``-1``): the adapter passes the packed
-    source parameters through unchanged.  ``forward`` transposes each weight
-    once, inside the flow, to the GMM-ready ``[E, K, N]`` that strategies and
-    operators consume; ``backward`` transposes the wgrad result back to
-    ``[E, O, K]``.
+    The weight contract is fixed to the HuggingFace live layout ``[E, O, K]``
+    (contracting ``K`` at ``-1``): strategies select persistent ``[E, O, K]``
+    weights, ``forward`` runs ``layout="NT"``, ``dgrad`` runs ``layout="NN"``,
+    and ``wgrad`` runs ``grad_output^T @ inputs`` (``layout="TN"``) to emit
+    contiguous ``[E, O, K]`` gradients directly without physical transpose copies.
     """
 
     FORMAT_NAME: str
@@ -96,29 +97,16 @@ class GroupedLinear(ABC):
     @property
     @abstractmethod
     def weight_forward_is_rowwise(self) -> bool:
-        """Declare the weight view required by this strategy's forward NN GMM.
+        """Declare the weight view required by this strategy's forward NT GMM.
 
-        Return ``True`` when the forward kernel consumes the row-wise weight
-        view, or ``False`` when it consumes the column-wise view. This is a
-        backend/kernel layout contract, not a user-facing quantization option:
-        the shared lifecycle uses it to build the forward view and, when an
-        input gradient is needed, the opposite view for the dgrad NT GMM. After
-        the forward call, it releases the forward view and retains only the
-        view required by backward.
-
-        The current strategies use these layouts:
-
-        * MXFP8 and HiFloat8 use the column-wise view for forward NN GMM.
-        * Native W4A8 uses the row-wise view for forward NN GMM.
-        * Fake W4A8 uses the column-wise view with block size 32, matching its
-          ordinary MXFP8 GMM weight layout.
-
-        Each strategy must declare its layout explicitly because no single
-        default is valid for all supported kernels; an incorrect view can make
-        the quantized weights incompatible with the selected GMM kernel.
+        Return ``True`` when the forward kernel consumes the row-wise ``[E, O, K]``
+        weight view, or ``False`` when it consumes the column-wise view. The shared
+        lifecycle builds the forward view and, when an input gradient is needed,
+        the opposite view for the dgrad NN GMM, then releases the forward view
+        immediately after the forward call.
 
         Returns:
-            Whether the forward NN GMM consumes the row-wise weight view.
+            Whether the forward NT GMM consumes the row-wise weight view.
         """
 
     @abstractmethod
@@ -141,7 +129,13 @@ class GroupedLinear(ABC):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensor:
-        """Create the format-specific weight representation."""
+        """Select the persistent format-specific weight representation.
+
+        Args:
+            weight: Persistent computation weight in model parameter orientation.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
+        """
 
     @abstractmethod
     def quantize_grad_output(
@@ -177,7 +171,15 @@ class GroupedLinear(ABC):
         group_list: torch.Tensor,
         group_list_type: int,
     ) -> torch.Tensor:
-        """Run the complete forward lifecycle using this strategy's hooks."""
+        """Run the complete forward lifecycle using this strategy's hooks.
+
+        Args:
+            ctx: Autograd context used to save operands for backward.
+            inputs: Current input activations.
+            weight: Persistent computation weight in model parameter orientation.
+            group_list: Per-expert token counts or cumulative boundaries.
+            group_list_type: Encoding used by group_list.
+        """
 
         # Shared validation gate for live [E, O, K] geometry and group
         # invariants. Errors use FORMAT_NAME as their prefix.
@@ -205,13 +207,12 @@ class GroupedLinear(ABC):
         ctx.strategy = self
         ctx.empty_input = inputs.shape[0] == 0
         if ctx.empty_input:
+            if isinstance(weight, QuantizedTensor):
+                save_weight_references(ctx, weight)
             # Return the output width O even when the input is empty.
             ctx.save_for_backward(effective_group_list)
             return inputs.new_empty((0, self.output_features(weight)))
 
-        # The adapter hands live ``[E, O, K]`` weights; transpose once to the
-        # GMM-ready ``[E, K, N]`` that quantizers and operators consume.
-        gmm_weight = weight.transpose(-2, -1).contiguous()
         needs_grad_input = inputs.requires_grad
         needs_grad_weight = weight.requires_grad
         # Quantize activations: rowwise for forward and colwise for wgrad.
@@ -222,25 +223,24 @@ class GroupedLinear(ABC):
             group_list=effective_group_list,
             group_list_type=effective_group_list_type,
         )
-        # The forward NN and dgrad NT kernels consume opposite weight views.
+        # The forward NT and dgrad NN kernels consume opposite weight views.
         forward_rowwise = self.weight_forward_is_rowwise
-        # Always build the forward view; build the opposite dgrad view only
-        # when the input gradient needs the weight.
+        backward_view = needs_grad_input and not isinstance(weight, QuantizedTensor)
         if forward_rowwise:
-            weight_rowwise, weight_colwise = True, needs_grad_input
+            weight_rowwise, weight_colwise = True, backward_view
         else:
-            weight_rowwise, weight_colwise = needs_grad_input, True
-        # Quantize the GMM-ready [E, K, N] weight.
+            weight_rowwise, weight_colwise = backward_view, True
+        # Recipes select persistent compute buffers; floating weights are rejected.
         weight_quant = self.quantize_weight(
-            gmm_weight,
+            weight,
             rowwise=weight_rowwise,
             colwise=weight_colwise,
         )
-        # Run the forward NN GMM and produce the output.
+        # Run the forward NT GMM (inputs [R, K] @ weight^T [E, K, O] -> [R, O]).
         output = self.grouped_matmul(
             input_quant,
             weight_quant,
-            layout="NN",
+            layout="NT",
             group_list=effective_group_list,
             group_type=GMM_GROUP_M,
             group_list_type=effective_group_list_type,
@@ -256,15 +256,16 @@ class GroupedLinear(ABC):
         # The forward view is spent; keep only the direction backward needs.
         input_quant.update_usage(rowwise=False, colwise=needs_grad_weight)
         # Dgrad consumes the opposite view. Release both views when it is unused.
-        if not needs_grad_input:
-            weight_quant.update_usage(rowwise=False, colwise=False)
-        elif forward_rowwise:
-            weight_quant.update_usage(rowwise=False, colwise=True)
-        else:
-            weight_quant.update_usage(rowwise=True, colwise=False)
+        if not isinstance(weight, QuantizedTensor):
+            if not needs_grad_input:
+                weight_quant.update_usage(rowwise=False, colwise=False)
+            elif forward_rowwise:
+                weight_quant.update_usage(rowwise=False, colwise=True)
+            else:
+                weight_quant.update_usage(rowwise=True, colwise=False)
         operands = (
             input_quant if needs_grad_weight else None,
-            weight_quant if needs_grad_input else None,
+            weight if isinstance(weight, QuantizedTensor) else weight_quant if needs_grad_input else None,
         )
         ctx.quantized_operands_saved = all(
             operand is None or isinstance(operand, QuantizedTensor)
@@ -316,6 +317,10 @@ class GroupedLinear(ABC):
             (group_list,) = ctx.saved_tensors
             input_quant = ctx.input_quant
             weight_quant = ctx.weight_quant
+        if needs_grad_input and isinstance(weight_quant, QuantizedTensor):
+            weight_quant = self.quantize_weight(
+                weight_quant, rowwise=not self.weight_forward_is_rowwise, colwise=self.weight_forward_is_rowwise,
+            )
         # Quantize grad_output with the views required by backward.
         grad_quant = self.quantize_grad_output(
             grad_output,
@@ -327,30 +332,27 @@ class GroupedLinear(ABC):
         grad_input = None
         grad_weight = None
         if needs_grad_input:
-            # dgrad: grad_output × retained weight (NT).
+            # dgrad: grad_output [R, O] @ retained weight [E, O, K] (NN) -> [R, K].
             grad_input = self.grouped_matmul(
                 grad_quant,
                 weight_quant,
-                layout="NT",
+                layout="NN",
                 group_list=group_list,
                 group_type=GMM_GROUP_M,
                 group_list_type=ctx.group_list_type,
                 output_dtype=ctx.input_dtype,
             )
         if needs_grad_weight:
-            # wgrad: retained input × grad_output (TN), producing [E, K, O].
+            # wgrad: grad_output^T [O, M_e] @ retained input [M_e, K] (TN) -> [E, O, K].
             grad_weight = self.grouped_matmul(
-                input_quant,
                 grad_quant,
+                input_quant,
                 layout="TN",
                 group_list=group_list,
                 group_type=GMM_GROUP_K,
                 group_list_type=ctx.group_list_type,
                 output_dtype=ctx.weight_dtype,
             )
-            # The TN wgrad is GMM-shaped ``[E, K, O]``; transpose back to the
-            # live ``[E, O, K]`` parameter layout.
-            grad_weight = grad_weight.transpose(-2, -1).contiguous()
 
         grad_quant.update_usage(rowwise=False, colwise=False)
         ctx.input_quant = None

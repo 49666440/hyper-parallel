@@ -19,7 +19,6 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
-from types import SimpleNamespace
 from typing import Any
 
 # This package provides PyTorch-specific high-performance modules.
@@ -27,10 +26,10 @@ import torch
 from torch import nn
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 
-from hyper_parallel.components import functional
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.functional.rotary_embedding import apply_rotary_pos_emb_bsnd
 
 
 
@@ -75,24 +74,7 @@ def apply_mla_rope(
         Rotated BSND features. Interleaved inputs become the half-band order consumed by MLA.
         No extra contiguous conversion is imposed on the caller's layout.
     """
-    if position_embeddings is None:
-        return tensor
-    cos, sin = (part.to(tensor.dtype) for part in position_embeddings)
-    if cos.ndim == 2:
-        cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
-    if interleaved:
-        cos, sin = (part[..., :tensor.shape[-1] // 2].repeat_interleave(2, dim=-1)
-                    for part in (cos, sin))
-    cos, sin = (part.expand(tensor.shape[0], -1, -1).transpose(0, 1) for part in (cos, sin))
-    rotated = functional.apply_rotary_pos_emb_single(
-        tensor.transpose(0, 1), cos, sin,
-        rotary_interleaved=interleaved, use_fused_rotary_pos_emb=True,
-    )
-    if interleaved:
-        # V3 consumes real/imaginary half-bands; the kernel returns adjacent pairs.
-        rotated = rotated.permute(1, 2, 0, 3)
-        return rotated.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2).transpose(1, 2)
-    return rotated.transpose(0, 1)
+    return apply_rotary_pos_emb_bsnd(tensor, position_embeddings, interleaved=interleaved)
 
 
 @dataclass(frozen=True)
@@ -205,17 +187,11 @@ class MultiLatentAttentionModule(nn.Module):
         self.rotary_interleaved = bool(
             getattr(module, "rotary_interleaved", getattr(config, "rope_interleave", False))
         )
-        # These source variants change attention math; ignoring the flags would
-        # silently replace them with ordinary MLA. Keep only construction guards.
+        # Parameter sinks change attention math and cannot be replaced by ordinary MLA.
         if getattr(module, "param_sink_number", 0) > 0:
             raise ValueError(
                 "MultiLatentAttention only implements standard MLA; parameter-sink attention "
                 "must use the sink high-performance interfaces."
-            )
-        if getattr(module, "use_mome", False):
-            raise NotImplementedError(
-                "MultiLatentAttention only implements standard MLA; MOME must use the "
-                "aggregate_hidden high-performance path."
             )
 
         self._initialize_latent_projection(module)
@@ -288,8 +264,8 @@ class MultiLatentAttentionModule(nn.Module):
         self.is_causal = getattr(config, "is_causal", True)
         self.sliding_window = getattr(config, "sliding_window", None)
         self.rotary_interleaved = bool(getattr(config, "rotary_interleaved", getattr(config, "rope_interleave", False)))
-        if getattr(config, "use_mome", False) or getattr(config, "param_sink_number", 0) > 0:
-            raise ValueError("MLA config construction does not support MOME or parameter-sink attention")
+        if getattr(config, "param_sink_number", 0) > 0:
+            raise ValueError("MLA config construction does not support parameter-sink attention")
         self._source_is_fused = True
         self._q_latent_output_size = self.q_lora_rank
         self._kv_latent_output_size = self.kv_lora_rank + self.qk_rope_head_dim
@@ -303,10 +279,10 @@ class MultiLatentAttentionModule(nn.Module):
         )
         eps = getattr(config, "rms_norm_eps", 1e-6)
         self.q_a_layernorm = RMSNorm(
-            config=SimpleNamespace(hidden_size=self.q_lora_rank, eps=eps), use_fused_ops=True,
+            hidden_size=self.q_lora_rank, eps=eps,
         ).to(dtype=dtype)
         self.kv_a_layernorm = RMSNorm(
-            config=SimpleNamespace(hidden_size=self.kv_lora_rank, eps=eps), use_fused_ops=True,
+            hidden_size=self.kv_lora_rank, eps=eps,
         ).to(dtype=dtype)
         self.q_b_proj = nn.Linear(self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False, dtype=dtype)
         self.kv_b_proj = nn.Linear(

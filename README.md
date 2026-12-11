@@ -2,7 +2,11 @@
 <!-- The branded README header and QR images use HTML for layout and sizing. -->
 
 <div align="center">
-  <img src="docs/images/hyperparallel-logo.png" alt="HyperParallel Logo" title="HyperParallel logo" width="50%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hyperparallel-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hyperparallel-light.svg">
+    <img src="docs/images/hyperparallel-light.svg" alt="HyperParallel" width="50%">
+  </picture>
 
 [![WeChat community](https://img.shields.io/badge/WeChat-64A519?style=flat&logo=wechat&logoColor=07C160)](#parallel-training-system-sig)
 [![HyperParallel on REDnote](https://img.shields.io/badge/REDnote-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#xiaohongshu-qrcode)
@@ -104,7 +108,8 @@ torchrun --standalone --nproc_per_node=8 \
 
 See [Training Configuration and Components](hyper_parallel/models/README.md) for field definitions and parsing rules.
 
-KDA/GDN Ascend C backends use the official FLA-NPU `26.10.0+feature` release.
+KDA/GDN Triton backends use the official FLA `v0.6.0` release; Ascend C backends use
+the official FLA-NPU `26.10.0+feature` release.
 See [backend installation](hyper_parallel/components/functional/README.md#linear-attention-backends)
 and [linear-attention CP configuration](docs/guide/linear_attention_tnd_cp.md) for supported protocols and runtime requirements.
 
@@ -172,11 +177,12 @@ Scan the QR code below to follow HyperParallel on REDnote (account: `hyperparall
 
 ## 📄 Technical Reports
 
-- HyperParallel-FSDP: Topology-Aware Fully Sharded Training with Layout-Driven Muon on Ascend SuperPods [[paper](https://arxiv.org/abs/2609.21594)]
-- HyperParallel-Mpipe: A Composable Algebra System for Optimizing MLLM Training over Supernode Clusters [[paper](https://arxiv.org/abs/2607.03229)]
-- HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs [[paper](https://arxiv.org/abs/2605.23764)]
-- HyperParallel: A Supernode-Affinity AI Framework [[paper](https://arxiv.org/abs/2603.03731)]
-- HyperOffload: Graph-Driven Hierarchical Memory Management for Large Language Models on SuperNode Architectures [[paper](https://arxiv.org/abs/2602.00748)]
+1. W. Xue et al., “HyperInfraRSI: Evidence-Guided Optimization of Distributed Model Training,” [arXiv:2612.05885](https://arxiv.org/abs/2612.05885), 2026.
+2. M. Sun et al., “HyperParallel-FSDP: Topology-Aware Fully Sharded Training with Layout-Driven Muon on Ascend SuperPods,” [arXiv:2609.21594](https://arxiv.org/abs/2609.21594), 2026.
+3. C. Li et al., “HyperParallel-Mpipe: A Composable Algebra System for Optimizing MLLM Training over Supernode Clusters,” [arXiv:2607.03229](https://arxiv.org/abs/2607.03229), 2026.
+4. Z. Jin et al., “HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs,” [arXiv:2605.23764](https://arxiv.org/abs/2605.23764), 2026.
+5. X. Zhang et al., “HyperParallel: A Supernode-Affinity AI Framework,” [arXiv:2603.03731](https://arxiv.org/abs/2603.03731), 2026.
+6. F. Liu et al., “HyperOffload: Graph-Driven Hierarchical Memory Management for Large Language Models on SuperNode Architectures,” [arXiv:2602.00748](https://arxiv.org/abs/2602.00748), 2026.
 
 ---
 
@@ -186,6 +192,26 @@ We thank the following partners and projects for their work and support:
 
 - [Pengcheng Laboratory](https://www.pcl.ac.cn/)
 - [LlamaFactory](https://github.com/hiyouga/LlamaFactory)
+
+---
+
+## Citation
+
+If you use HyperParallel in your research, please cite the [HyperParallel-FSDP paper](https://arxiv.org/pdf/2609.21594).
+
+```bibtex
+@misc{sun2026hyperparallelfsdptopologyawarefullysharded,
+  title = {{HyperParallel-FSDP}: Topology-Aware Fully Sharded Training with Layout-Driven {Muon} on {Ascend SuperPods}},
+  author = {Mo Sun and Yifan Yao and Yanwei Liu and Luobin Liu and Zhenzhang Yang and
+            Kaisheng Wang and Xiangyu Meng and Chen Li and Xizheng Pang and Huilan Li and
+            Xinglei Xu and Yushi Cui and Xinyao Lin and Kaiqi Chen and Jie Zhang and Zeke Wang and Teng Su},
+  year = {2026},
+  eprint = {2609.21594},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.DC},
+  url = {https://arxiv.org/abs/2609.21594}
+}
+```
 
 ---
 

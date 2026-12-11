@@ -8,6 +8,18 @@ model:
   torch_dtype: bfloat16
   attn_implementation: eager
   config_overrides:
+    # Keep the four-layer prefix and use matching reduced Engram assets.
+    num_hidden_layers: 4
+    n_routed_experts: 96
+    layer_types: [sliding_attention, sliding_attention, sliding_attention, sliding_attention]
+    mlp_layer_types: [moe, moe, moe, moe]
+    v41_compress_ratios: [0, 0, 2, 2]
+    v41_kv_source_layer_ids: [2]
+    v41_index_source_layer_ids: [2]
+    v41_engram_layer_ids: [1]
+    v41_vision_enabled: false
+    v41_dspark_depth: 0
+    v41_dspark_target_layer_ids: []
     moe_aux_loss_coeff: 0.0001
     v41_indexer_loss_coeff: 0.001
     v41_candidate_source_layer_id: -1
@@ -79,7 +91,7 @@ dataset:
   _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
   data_path: ./output/datasets/wikitext-train.jsonl
   data_config:
-    max_seq_len: 2304
+    max_seq_len: 4096
     create_attention_mask_in_dataloader: true
     labels_are_shifted: true
     cache_dir: ./output/dsv41_graph/wikitext_fsdp_tp_ep_cache
@@ -102,7 +114,6 @@ dataloader:
       # Every active model compress ratio; the graph boundary prepares
       # per-ratio compressed-key metadata from this list.
       compress_ratios:
-      - 1
       - 2
   # Packing can consume several source documents per row; retain the natural
   # source instead of capping it at train_iters * global_batch_size.
@@ -111,8 +122,7 @@ checkpoint:
   save_ckpt: false
 model_init_dtype: bfloat16
 plan_overrides:
-# Public families own parameter layouts and TP/SP token boundaries.
-# TP=2 keeps ordinary EP compute and local mHC instead of the TP=1 fused path.
+# Use the public mHC and Engram implementations with their declared layouts.
 - match:
   - model.layers.*.attn_hc
   - model.layers.*.ffn_hc
@@ -125,8 +135,12 @@ plan_overrides:
     kind: module
     implementation:
       _target_: hyper_parallel.components.modules.Engram
-- match: model.layers.*.mlp.experts
+# The graph EP route keeps packed sequence IDs aligned and supports empty receive splits.
+- match: model.layers.*.mlp.forward
+  when: ep
   replace:
-    kind: module
+    kind: method
     implementation:
-      _target_: hyper_parallel.components.modules.GroupedExperts
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+      use_grouped_gemm: true
+      fix_router: false

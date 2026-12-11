@@ -29,17 +29,16 @@ class TestFamilyImportCompatibility(unittest.TestCase):
     """Keep canonical package and implementation exports consistent."""
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_default_member_names_are_local(self) -> None:
+    def test_default_member_names_match_registrations(self) -> None:
         """Feature: Module family member names.
         Description: Inspect migrated canonical registrations.
-        Expectation: Every family retains a local default member.
+        Expectation: Norm families default to base, MLP to swiglu, and other families to local.
         """
         entries = (
             ("common.rms_norm", ("RMSNorm", "OffsetRMSNorm")),
             ("common.causal_lm_head", ("CausalLMHead",)),
-            ("common.situ_mlp", ("SiTUMLP",)),
-            ("mlp", ("SwiGLUMLP",)),
-            ("mlp.mlp_family", ("SwiGLUMLP",)),
+            ("mlp", ("MLP",)),
+            ("mlp.mlp_family", ("MLP",)),
             ("moe.shared_expert", ("SharedExpert",)),
             ("common.rotary_embedding", ("RotaryEmbedding",)),
             ("common.spatial_merge_projector", ("SpatialMergeProjector",)),
@@ -49,11 +48,14 @@ class TestFamilyImportCompatibility(unittest.TestCase):
         )
         for module_name, factories in entries:
             module = importlib.import_module(f"hyper_parallel.components.modules.{module_name}")
+            expected_variant = "base" if module_name == "common.rms_norm" else "local"
+            if module_name in ("mlp", "mlp.mlp_family"):
+                expected_variant = "swiglu"
             for name in factories:
                 with self.subTest(family=name):
                     family = get_module_family(getattr(module, name))
-                    self.assertEqual(family.default_variant, "local")
-                    self.assertIn("local", family.variants)
+                    self.assertEqual(family.default_variant, expected_variant)
+                    self.assertIn(expected_variant, family.variants)
 
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
@@ -66,8 +68,8 @@ class TestFamilyImportCompatibility(unittest.TestCase):
         for name, cls, factory in (
             ("common.rms_norm", "RMSNormModule", "RMSNorm"),
             ("common.causal_lm_head", "CausalLMHeadModule", "CausalLMHead"),
-            ("common.situ_mlp", "SiTUMLPModule", "SiTUMLP"),
-            ("mlp", "SwiGLUMLPModule", "SwiGLUMLP"),
+            ("mlp", "SiTUMLPModule", "MLP"),
+            ("mlp", "SwiGLUMLPModule", "MLP"),
             ("moe.shared_expert", "SharedExpertModule", "SharedExpert"),
             ("moe.router", "GateModule", "Gate"),
         ):
@@ -92,8 +94,8 @@ class TestFamilyImportCompatibility(unittest.TestCase):
             ("mhc", "mhc_post", "MhcPostModule", "MHCPost"),
             ("mhc", "pipelined_mhc", "PipelinedMhcModule", "PipelinedMhc"),
             ("engram", "engram", "EngramModule", "Engram"),
-            ("mlp", "swiglu_mlp", "SwiGLUMLPModule", "SwiGLUMLP"),
-            ("mlp", "swiglu_mlp", "W1W2SwiGLUMLPModule", "SwiGLUMLP"),
+            ("mlp", "swiglu_mlp", "SwiGLUMLPModule", "MLP"),
+            ("mlp", "situ_mlp", "SiTUMLPModule", "MLP"),
         ):
             with self.subTest(cls=cls):
                 public = importlib.import_module(f"hyper_parallel.components.modules.{package}")

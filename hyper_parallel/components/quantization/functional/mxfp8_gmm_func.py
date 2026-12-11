@@ -57,8 +57,8 @@ class MXFP8GroupedLinear(GroupedLinear):
 
     @property
     def weight_forward_is_rowwise(self) -> bool:
-        """Use the column-wise weight view in the forward NN GMM."""
-        return False
+        """Use the row-wise ``[E, O, K]`` weight view in the forward NT GMM."""
+        return True
 
     def quantize_input(
         self,
@@ -71,8 +71,8 @@ class MXFP8GroupedLinear(GroupedLinear):
     ) -> QuantizedTensor:
         """Quantize grouped activations for the MXFP8 input role."""
         return self.quantizer.quantize(
-            inputs,
-            group_list=group_list,
+            inputs.contiguous(),
+            group_list=group_list if colwise else None,
             group_list_type=group_list_type,
             rowwise=rowwise,
             colwise=colwise,
@@ -85,8 +85,14 @@ class MXFP8GroupedLinear(GroupedLinear):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensor:
-        """Quantize expert weights for the MXFP8 weight role."""
-        return self.quantizer.quantize(
+        """Reuse persistent MXFP8 expert weights prepared by the optimizer.
+
+        Args:
+            weight: Persistent MXFP8 expert weight.
+            rowwise: Require row-wise data and scales.
+            colwise: Require column-wise data and scales.
+        """
+        return self.quantizer.quantize_weight(
             weight,
             rowwise=rowwise,
             colwise=colwise,
@@ -103,8 +109,8 @@ class MXFP8GroupedLinear(GroupedLinear):
     ) -> QuantizedTensor:
         """Quantize output gradients for the MXFP8 gradient role."""
         return self.quantizer.quantize(
-            grad_output,
-            group_list=group_list,
+            grad_output.contiguous(),
+            group_list=group_list if colwise else None,
             group_list_type=group_list_type,
             rowwise=rowwise,
             colwise=colwise,

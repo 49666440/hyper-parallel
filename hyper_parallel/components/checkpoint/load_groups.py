@@ -155,7 +155,13 @@ def _index_sharded_checkpoint(directory: Path, index_path: Path) -> CheckpointIn
 
     files_by_key = {}
     for key, relative_path in weight_map.items():
-        file_path = directory / relative_path
+        # weight_map comes from the checkpoint itself, so its shard names are untrusted: keep every
+        # shard inside the checkpoint directory. The paths stay lexical on purpose, because Hub
+        # snapshots legitimately link shard files into the shared blob cache outside the snapshot.
+        shard = Path(relative_path)
+        if shard.is_absolute() or ".." in shard.parts or shard.suffix != ".safetensors":
+            raise ValueError(f"Safetensors shard path for {key} escapes the checkpoint directory: {relative_path}")
+        file_path = directory / shard
         if not file_path.is_file():
             raise ValueError(f"Safetensors shard for {key} does not exist: {file_path}")
         files_by_key[key] = file_path
@@ -301,15 +307,21 @@ def make_tensor_loader(index: CheckpointIndex, source_key: str) -> Callable[[], 
 
 def _scoped_candidates(candidates: Sequence[WeightConverter], target_name: str) -> list[WeightConverter]:
     """The candidates scoped to a module that holds ``target_name``."""
-    return [
-        converter
-        for converter in candidates
-        if converter.scope_prefix is not None
-        and (
-            target_name == converter.scope_prefix
-            or target_name.startswith(f"{converter.scope_prefix}.")
-        )
-    ]
+    exact = []
+    prefixed = []
+    for converter in candidates:
+        scope = converter.scope_prefix
+        if scope is None:
+            continue
+        if target_name == scope or target_name.startswith(f"{scope}."):
+            exact.append(converter)
+            continue
+        base = getattr(converter, "base_model_prefix", None)
+        if base and scope and scope != base and not scope.startswith(f"{base}."):
+            full_scope = f"{base}.{scope}"
+            if target_name == full_scope or target_name.startswith(f"{full_scope}."):
+                prefixed.append(converter)
+    return exact or prefixed
 
 
 def select_unique_converter(

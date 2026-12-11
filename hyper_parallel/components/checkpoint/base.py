@@ -85,8 +85,8 @@ class CheckpointerBase(ABC):
             path: Directory holding the checkpoint.
             state: Payload to fill; its existing keys define what is read.
             strict_model: Require every requested ``model`` key to exist in the
-                checkpoint. Disable for adapter-only (PEFT) checkpoints, which
-                legitimately omit frozen base weights.
+                checkpoint. PEFT callers request only their trainable subset and
+                must keep this enabled; frozen base weights are not requested.
             extra_state_skeleton: A dict shaped like the ``extra_state`` that
                 was saved. Required to restore a bundle that was embedded in
                 the payload, because a backend fills only the keys the caller
@@ -95,6 +95,21 @@ class CheckpointerBase(ABC):
         Returns:
             The same ``state`` object, filled.
         """
+
+    def validate_model_keys(self, path: str, expected_keys: set[str], *,
+                            allowed_extra_keys: Optional[set[str]] = None) -> None:
+        """Require complete requested model coverage and reject unknown persisted keys.
+
+        Args:
+            path: Checkpoint directory to inspect before restoring any tensors.
+            expected_keys: Required model state keys owned by this rank, without a model prefix.
+            allowed_extra_keys: Known local keys that may be present but are not loaded.
+                Defaults to exact key matching. Compare the global unions across ranks.
+
+        Raises:
+            NotImplementedError: The backend cannot validate exact model coverage.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support exact PEFT model-key validation")
 
     def maybe_wait_for_async_save(self) -> None:
         """Block until an in-flight async save is fully persisted.
@@ -115,11 +130,15 @@ class CheckpointerBase(ABC):
         return
 
     def find_latest_checkpoint(self, checkpoint_dir: str) -> Optional[str]:
-        """Return the newest resumable checkpoint under ``checkpoint_dir``.
+        """Return a concrete checkpoint directory, or find the newest under a root.
 
         An instance method like the rest of this interface, so a backend whose
         discovery needs configuration (an object-store client, credentials, a
         bucket) has somewhere to read it from. Returns ``None`` when the
-        directory holds no usable checkpoint.
+        directory holds no usable checkpoint. An explicitly supplied checkpoint
+        directory takes precedence over discovery of child checkpoints.
+
+        Args:
+            checkpoint_dir: Concrete checkpoint directory or root containing saved steps.
         """
         raise NotImplementedError

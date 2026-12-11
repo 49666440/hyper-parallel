@@ -49,19 +49,18 @@ PyTorch、torch-npu、算子编译依赖及本仓库。版本组合见
 cd /path/to/hyper-parallel
 source /home/chaoran/cann/cann-9.1.0/set_env.sh
 
-python3 -m pip download --no-deps \
+pip download --no-deps \
   --index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi \
   -d /tmp/qwen3_8-wheels triton-ascend==3.2.2
 sed '/^psutil==/d' examples/qwen3_8/requirements.txt > /tmp/qwen3_8-resolved.txt
-python3 -m pip install --index-url=https://repo.huaweicloud.com/repository/pypi/simple \
+pip install --index-url=https://repo.huaweicloud.com/repository/pypi/simple \
   --find-links=/tmp/qwen3_8-wheels -r /tmp/qwen3_8-resolved.txt
-python3 -m pip install --no-deps psutil==7.2.2
-python3 -m pip install -e . --no-deps
+pip install --no-deps psutil==7.2.2
+pip install -e . --no-deps
 ```
 
 `requirements.txt` 固定了 PyTorch 2.9.0、torch-npu 2.9.0.post6、Triton-Ascend 3.2.2、
-Transformers 5.13.0 等 Python 依赖。`pip install -e . --no-deps` 安装当前仓库，避免根目录可选
-`[torch]` extra 的不同 PyTorch 版本覆盖本示例的版本组合。融合算子源码已在
+Transformers 5.13.0 等 Python 依赖。`pip install -e . --no-deps` 以可编辑模式安装当前仓库，沿用本示例固定的版本组合。融合算子源码已在
 [`components/functional/_triton/gated_delta_net`](../../hyper_parallel/components/functional/_triton/gated_delta_net)；不需要另装 FLA、
 AscendC GDN 扩展或 `causal-conv1d`。Triton-Ascend 与普通 Triton 共用 `triton` 包路径，安装后不要再
 单独升级普通 Triton；相关说明见[官方安装指南](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/installation_guide.md)。
@@ -117,7 +116,7 @@ python examples/qwen3_8/tools/analyze_data_distribution.py \
 
 脚本生成 `decif_length_distribution.png`、逐样本 CSV 和汇总 JSON。`--max-seq-len` 必须与实际训练
 覆盖值一致；默认使用 `enable_thinking=true` 和 `reasoning_effort=medium`。绘图环境缺少 Matplotlib 时，
-先执行 `python -m pip install matplotlib`。统计保留零监督样本并单独计数；当前训练 transform 会过滤
+先执行 `pip install matplotlib`。统计保留零监督样本并单独计数；当前训练 transform 会过滤
 这类样本，因此源数据长度分布不等于训练实际采样后的分布。
 
 脚本默认使用 8 张 NPU、`MASTER_ADDR=127.0.0.1`、`MASTER_PORT=29500`；可用同名环境变量覆盖。
@@ -202,15 +201,11 @@ torchrun --standalone --nproc_per_node=8 \
 
 ## 5. A3 训练镜像
 
-[`docker/Dockerfile.models-npu-a3`](../../docker/Dockerfile.models-npu-a3) 以 CANN 9.1.0 A3、Python 3.11
-为基础，固定了上述 FSDP+CP 实验的 PyTorch、torch-npu、高性能算子及数据处理依赖，并安装当前仓库源码。
-镜像构建时还会编译 offline Indexed Dataset 使用的 C++ 索引模块。
-在 ARM64 构建机的仓库根目录执行：
+在 ARM64 构建机的仓库根目录生成 A3 基础镜像。镜像使用 CANN 9.2.0，包含 HyperParallel 和 Indexed Dataset 的 C++ 索引模块。
 
 ```bash
-docker build -f docker/Dockerfile.models-npu-a3 -t hyper-parallel-a3 .
+bash docker/build.sh -t a3 -o ubuntu22.04
 ```
 
-镜像不包含模型权重、Indexed Dataset 或输出目录；在 A3 训练节点启动容器时挂载这些目录，
-再执行第 3 节的 FSDP+CP `torchrun` 命令。构建机上不需要 A3 NPU，但算子执行和训练性能仍需在
-A3 机器上验证。
+启动容器和挂载模型、数据的方法见[镜像概述](../../docker/OVERVIEW.zh.md)。第 3 节的融合算子与依赖针对 CANN 9.1.0 的实验环境。
+在新镜像中训练前，需选择与镜像配套的算子并在 A3 上验证。复现第 4 节的历史结果请使用第 1 节列出的软件版本。

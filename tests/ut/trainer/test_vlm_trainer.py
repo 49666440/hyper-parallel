@@ -28,6 +28,7 @@ from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeter
 from hyper_parallel.trainer.callbacks.logging_callback import LoggingCallback
 from hyper_parallel.trainer.state import TrainerState
 from hyper_parallel.trainer.vlm_trainer import VLMTrainer
+from tests.common.mark_utils import arg_mark
 
 
 class _CursorLoader:
@@ -150,7 +151,7 @@ class TestVLMTrainer(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     @staticmethod
-    def _make_trainer(num_micro_steps: int) -> VLMTrainer:
+    def _make_trainer(num_micro_steps: int, *, microbatch_sum_metrics: tuple[str, ...] = ()) -> VLMTrainer:
         """Build the step dependencies while retaining real callback dispatch."""
         trainer = VLMTrainer.__new__(VLMTrainer)
         base = BaseTrainer.__new__(BaseTrainer)
@@ -169,35 +170,83 @@ class TestVLMTrainer(unittest.TestCase):
         base.prepare_optimizer_step = Mock(side_effect=lambda loss, metrics: (loss, 0.5))
         base.step_optimizers_and_schedulers = Mock()
         base._end_model_integration_step = Mock()  # pylint: disable=protected-access
-        meter = EnvironMeterCallback(base, microbatch_mean_metrics=("router_aux_loss",))
-        base._callbacks = [meter]
+        meter = EnvironMeterCallback(base, microbatch_sum_metrics=microbatch_sum_metrics)
+        base._callbacks = [meter]  # pylint: disable=protected-access  # Install callbacks in the lightweight fixture.
         return trainer
 
-    def test_router_aux_mean_reaches_shared_metrics_and_logger(self) -> None:
-        """Publish the AUX mean through VLM callbacks while keeping the training loss sum."""
+    def test_flattened_micro_batches_keep_logical_sample_count(self) -> None:
+        """Count original rows through real callbacks without changing model inputs."""
         trainer = self._make_trainer(2)
+        inputs = {"input_ids": torch.ones((1, 12), dtype=torch.long)}
+        targets = {"labels": torch.ones((1, 12), dtype=torch.long), "logical_batch_size": 3}
+        trainer.base.get_batch = Mock(return_value=(inputs, targets))
+        trainer.base.forward_backward_step = Mock(return_value=(
+            torch.tensor(0.5), {"foundation_loss": torch.tensor(0.5)},
+        ))
+
+        trainer.train_step(iter(range(2)))
+
+        metrics = getattr(trainer.base, "step_env_metrics")
+        self.assertEqual(metrics["data/step_samples"], 6)
+        self.assertEqual(metrics["data/consumed_samples"], 6)
+        self.assertEqual(metrics["data/step_tokens"], 24)
+        self.assertNotIn("logical_batch_size", inputs)
+        for call in trainer.base.forward_backward_step.call_args_list:
+            self.assertIs(call.args[0], inputs)
+            self.assertIs(call.args[1], targets)
+
+    def test_diagnostic_means_reach_shared_metrics_and_logger(self) -> None:
+        """Publish diagnostic means through VLM callbacks while preserving step losses."""
+        trainer = self._make_trainer(3, microbatch_sum_metrics=("supervised_tokens",))
+        trainer.base.loss_names = ("foundation_loss",)
         trainer.base.config = SimpleNamespace(training=SimpleNamespace(logging_steps=1))
-        trainer.base._callbacks.append(LoggingCallback(trainer.base))
+        trainer.base._callbacks.append(  # pylint: disable=protected-access
+            LoggingCallback(trainer.base),
+        )
         trainer.base.get_batch = Mock(return_value=(
             {"input_ids": torch.ones((1, 4), dtype=torch.long)},
             {"labels": torch.ones((1, 4), dtype=torch.long)},
         ))
         trainer.base.forward_backward_step = Mock(side_effect=[
-            (torch.tensor(0.5), {"foundation_loss": torch.tensor(0.5), "router_aux_loss": torch.tensor(aux)})
-            for aux in (1.0, 3.0)
+            (torch.tensor(0.5), {"foundation_loss": torch.tensor(0.5), "router_aux_loss": torch.tensor(1.0),
+                                 "draft_quality": torch.tensor(1.0), "supervised_tokens": torch.tensor(3)}),
+            (torch.tensor(0.5), {"foundation_loss": torch.tensor(0.5), "router_aux_loss": torch.tensor(2.0),
+                                 "supervised_tokens": torch.tensor(4)}),
+            (torch.tensor(0.5), {"foundation_loss": torch.tensor(0.5), "router_aux_loss": torch.tensor(3.0),
+                                 "draft_quality": torch.tensor(4.0), "supervised_tokens": torch.tensor(5)}),
         ])
 
         with patch("hyper_parallel.trainer.callbacks.logging_callback.logger.info") as log:
-            result = trainer.train_step(iter(range(2)))
+            result = trainer.train_step(iter(range(3)))
 
         metrics = getattr(trainer.base, "step_env_metrics")
-        expected = {"training/router_aux_loss": 2.0, "training/foundation_loss": 1.0, "training/total_loss": 1.0}
+        expected = {
+            "training/router_aux_loss": 2.0,
+            "training/draft_quality": 2.5,
+            "training/supervised_tokens": 12.0,
+            "training/foundation_loss": 1.5,
+            "training/total_loss": 1.5,
+        }
         observed = {name: metrics[name] for name in expected}
         self.assertEqual(observed, expected, f"expected step metrics={expected}, got={observed}")
-        self.assertEqual(result["loss"], 1.0, f"expected backward loss sum=1.0, got={result['loss']}")
+        self.assertEqual(result["loss"], 1.5, f"expected backward loss sum=1.5, got={result['loss']}")
         log.assert_called_once()
         message = log.call_args.args[1]
         self.assertIn("training/router_aux_loss=2", message.split(), f"expected terminal AUX=2, got={message}")
+        self.assertIn("training/draft_quality=2.5", message.split())
+
+    def test_diagnostic_cannot_replace_named_objective(self) -> None:
+        """Keep the token-weighted objective when diagnostics use the same key."""
+        base = self._make_trainer(1).base
+        base.loss_fn = Mock(return_value=torch.tensor(2.0, requires_grad=True))
+        base.mesh.dp_size = 1
+        base.mesh.sequence_parallel = False
+        outputs = SimpleNamespace(extra_metrics={"foundation_loss": torch.tensor(99.0)})
+
+        loss, metrics = base.postforward(outputs, None, current_token_counts={"foundation_tokens": torch.tensor(3)})
+
+        torch.testing.assert_close(loss, torch.tensor(6.0))
+        torch.testing.assert_close(metrics["foundation_loss"], loss)
 
     def test_micro_steps_release_images_before_fetching_next_batch(self) -> None:
         """Bound image residency without changing accumulation or step metrics.
@@ -286,6 +335,58 @@ class TestVLMTrainer(unittest.TestCase):
         trainer.base.model_integration.begin_step.assert_called_once_with(1)
         trainer.base.prepare_optimizer_step.assert_called_once()
         trainer.base.step_optimizers_and_schedulers.assert_called_once_with()
+
+    def test_pipeline_step_schedules_batches_before_optimizer_update(self) -> None:
+        """Route VLM accumulation through the pipeline while leaving its iterator lazy."""
+        trainer = self._make_trainer(3)
+        setattr(trainer.base.model, "_hp_pipeline_partition", object())
+        trainer.base.config = SimpleNamespace(pipeline=SimpleNamespace(schedule="1f1b"))
+        trainer.base.forward_backward_step = Mock()
+        seen = []
+
+        def get_batch(iterator):
+            index = next(iterator)
+            seen.append(index)
+            return {"input_ids": torch.tensor([[index]])}, {"labels": torch.tensor([[index]])}
+
+        def pipeline(batches, count):
+            self.assertEqual(seen, [])
+            self.assertEqual(count, 3)
+            for inputs, labels in batches:
+                torch.testing.assert_close(inputs["input_ids"], labels["labels"])
+            return 6.0, {"foundation_loss": 6.0}
+
+        trainer.base.get_batch = get_batch
+        trainer.base.pipeline_forward_backward = Mock(side_effect=pipeline)
+        result = trainer.train_step(iter(range(3)))
+        self.assertEqual(seen, [0, 1, 2])
+        self.assertEqual(result, {"loss": 6.0, "grad_norm": 0.5})
+        trainer.base.forward_backward_step.assert_not_called()
+        trainer.base.step_optimizers_and_schedulers.assert_called_once()
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_mpipe_incomplete_batch_skips_optimizer_step(self) -> None:
+        """Feature: MPipe epoch exhaustion.
+        Description: Exhaust the loader after the first of two scheduled microbatches.
+        Expectation: The epoch loop receives StopIteration and leaves optimizer state untouched.
+        """
+        trainer = self._make_trainer(2)
+        setattr(trainer.base.model, "_hp_pipeline_partition", object())  # pylint: disable=protected-access
+        trainer.base.mesh.pp_size = 2
+        trainer.base.config = SimpleNamespace(pipeline=SimpleNamespace(schedule="mpipe"))
+        trainer.base.get_batch = Mock(side_effect=[({}, {}), StopIteration])
+
+        def _consume(batches, count):
+            for _ in range(count):
+                next(batches)
+
+        trainer.base.pipeline_forward_backward = _consume
+        with self.assertRaises(StopIteration):
+            trainer.train_step(iter(()))
+        owners = [call.kwargs["mpipe_owner"] for call in trainer.base.get_batch.call_args_list]
+        self.assertEqual(owners, [0, 1])
+        self.assertEqual(trainer.base.state.global_step, 0)
+        trainer.base.step_optimizers_and_schedulers.assert_not_called()
 
     def test_backward_failure_does_not_fetch_later_micro_batches(self) -> None:
         """Stop reading input when the current micro-step fails.

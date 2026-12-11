@@ -21,13 +21,18 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.quantization.quantizers.base import Quantizer
 from hyper_parallel.components.quantization.tensor.hifloat8_tensor import HiFloat8Tensor, HiFloat8TensorStorage
 from hyper_parallel.components.quantization.functional.base_gmm_func import _GroupedLinearFunction
 from hyper_parallel.components.quantization.functional.base_linear_func import _LinearFunction
 from hyper_parallel.components.quantization.functional.hifloat8_linear_func import HiFloat8LinearStrategy
 from hyper_parallel.components.quantization.functional.hifloat8_gmm_func import HiFloat8GroupedLinear
 from hyper_parallel.components.quantization.ops.npu_hifloat8 import hifloat8_matmul
-from hyper_parallel.components.quantization.modules.grouped_experts import GroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
+    QuantizedGroupedExperts,
+)
+
+from tests.ut.components.quantization.test_mxfp8_memory import PreparedWeight
 
 
 class IdentityOps:
@@ -55,7 +60,7 @@ class IdentityOps:
         return torch.stack([x.float() @ g.float() for x, g in zip(xs, gs)]).to(kwargs['output_dtype'])
 
 
-class IdentityQuantizer:
+class IdentityQuantizer(Quantizer):
     """Retain real HiFloat8 wrappers while replacing only hardware quantization."""
 
     npu_ops = IdentityOps()
@@ -70,23 +75,43 @@ class IdentityQuantizer:
             row_data=data if rowwise else None, col_data=data if colwise else None, scale=scale)
 
 
-def hifloat8_linear(inputs, weight, input_quantizer, weight_quantizer, grad_quantizer):
-    """Run Dense projection through the current shared autograd bridge."""
+def hifloat8_linear(inputs: torch.Tensor, weight: torch.Tensor, input_quantizer: IdentityQuantizer,
+                    weight_quantizer: IdentityQuantizer, grad_quantizer: IdentityQuantizer) -> torch.Tensor:
+    """Run a dense projection through the shared autograd bridge.
+
+    Args:
+        inputs: Input activations.
+        weight: Projection weights.
+        input_quantizer: Quantizer for input activations.
+        weight_quantizer: Quantizer for projection weights.
+        grad_quantizer: Quantizer for output gradients.
+    """
     return _LinearFunction.apply(
         inputs,
-        weight,
+        PreparedWeight.apply(weight, weight_quantizer),
         HiFloat8LinearStrategy(input_quantizer, weight_quantizer, grad_quantizer),
     )
 
 
 def hifloat8_grouped_linear(
-    inputs, weight, group_list, input_quantizer, weight_quantizer, grad_quantizer,
-    *, group_list_type,
-):
-    """Run grouped projection through the current shared autograd bridge."""
+    inputs: torch.Tensor, weight: torch.Tensor, group_list: torch.Tensor,
+    input_quantizer: IdentityQuantizer, weight_quantizer: IdentityQuantizer, grad_quantizer: IdentityQuantizer,
+    *, group_list_type: int,
+) -> torch.Tensor:
+    """Run a grouped projection through the shared autograd bridge.
+
+    Args:
+        inputs: Expert-major input activations.
+        weight: Grouped projection weights.
+        group_list: Expert token counts or cumulative offsets.
+        input_quantizer: Quantizer for input activations.
+        weight_quantizer: Quantizer for projection weights.
+        grad_quantizer: Quantizer for output gradients.
+        group_list_type: Encoding used by the group list.
+    """
     return _GroupedLinearFunction.apply(
         inputs,
-        weight,
+        PreparedWeight.apply(weight, weight_quantizer),
         group_list,
         HiFloat8GroupedLinear(input_quantizer, weight_quantizer, grad_quantizer),
         group_list_type,
@@ -186,7 +211,7 @@ class MemoryContractsTests(unittest.TestCase):
     def test_from_module_keeps_weights_and_rng(self) -> None:
         """
         Feature: Low-precision memory contracts.
-        Description: Convert existing expert parameters.
+        Description: Convert existing expert parameters through QuantizedGroupedExperts.
         Expectation: Parameter identity and RNG state are preserved.
         """
         source = nn.Module()
@@ -194,8 +219,11 @@ class MemoryContractsTests(unittest.TestCase):
         source.down_proj = nn.Parameter(torch.randn(2, 4, 6))
         source.act_fn = nn.SiLU()
         rng = torch.get_rng_state()
-        target = GroupedExperts.from_module(
-            source, fqn='experts', grouped_linear=HiFloat8GroupedLinear()
+        target = QuantizedGroupedExperts(
+            module=source,
+            module_fqn='experts',
+            context={'num_layers': 1},
+            strategy=HiFloat8GroupedLinear(),
         )
         self.assertIs(target.gate_up_proj, source.gate_up_proj)
         self.assertIs(target.down_proj, source.down_proj)

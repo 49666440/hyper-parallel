@@ -50,7 +50,7 @@ models/deepseek_v32/
 
 ## 环境要求
 
-- Transformers 需要包含 `deepseek_v32`：`requirements.txt` 要求 `transformers>=5.11.0`，既有原生模型验证记录为
+- Transformers 需要包含 `deepseek_v32`：`requirements.txt` 要求 `transformers>=5.11.0,<5.20`，既有原生模型验证记录为
   5.13.1；本轮新专家族核对了 5.13.1 源码接口，尚未重跑硬件数值和多卡验收。
 - 昇腾 NPU，DSA 算子依赖 CANN 与 `cann_ops_transformer`，见
   [functional README](../../components/functional/README.md#deepseek-v32-dsa)。
@@ -74,7 +74,7 @@ torchrun --standalone --nproc_per_node=1 \
 
 用命令行覆盖设置并行拓扑。recipe 将整个 `*.self_attn` 模块替换为 `DeepseekSparseAttention`，在 `cp_size > 1`
 时自动选择 CP 成员。`kv_cp_size` 须与 `accelerator.cp_size` 一致；示例使用 `allgather` 并开启通信重叠。
-参数含义见 [稀疏注意力说明](../../components/modules/attention/deepseek_sparse_attention/readme.md)。
+参数含义见 [稀疏注意力说明](../../components/modules/attention/deepseek_sparse_attention/README.md)。
 保留 recipe 的其他模块替换；CP2 的 attention 条目如下。专家模块族根据作业 mesh 选择 local/EP 执行，保留原生
 MoE 的路由和共享专家逻辑，不要再叠加旧的 `deepseekv3_ep_compute_fn` 方法替换。
 

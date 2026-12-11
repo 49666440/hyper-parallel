@@ -95,6 +95,8 @@ class ModelAdapterSpec:
         dit: provider returning a DiT-family construction adapter. Diffusers
             model classes remain upstream-owned; the adapter only resolves
             config, checkpoint, and condition-model contracts.
+        microbatch_sum_metrics: Diagnostic names that represent totals across
+            micro-batches, such as token counts.
     """
 
     architecture: str
@@ -119,3 +121,5 @@ class ModelAdapterSpec:
     sharding: Optional[Callable[..., Any]] = None
     native_parallel: Optional[Callable[..., Any]] = None
     dit: Optional[Callable[..., Any]] = None
+    pipeline_parallel: Optional[Callable[..., Any]] = None
+    microbatch_sum_metrics: tuple[str, ...] = ()

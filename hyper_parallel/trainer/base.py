@@ -34,8 +34,10 @@ import logging
 import os
 import sys
 from abc import ABC
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -48,6 +50,7 @@ from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerB
 from transformers.modeling_outputs import ModelOutput
 
 from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
+from hyper_parallel.trainer.runtime.timers import configure_timers, get_timers
 from hyper_parallel.auto_parallel.hyper_offload import OffloadSession
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
@@ -79,9 +82,11 @@ from hyper_parallel.trainer.runtime.metrics import mean_global_loss
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 from hyper_parallel.components.ops import ops
+from hyper_parallel.trainer.runtime.pipeline import TrainerPipeline
 from hyper_parallel.models._transformers.loss_parallel import causal_lm_loss_parallel
 from hyper_parallel.models._transformers.model_builder import _validate_optimize_dtype
 from hyper_parallel.models.external_state import get_model_external_state
+from hyper_parallel.models.registry import resolve_model_adapter
 from hyper_parallel.components.losses.model_output import ModelOutputLoss
 from hyper_parallel.core.optimizer import (
     ChainedOptimizer,
@@ -92,6 +97,7 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
     Float16OptimizerWithFloat16Params,
     MixedPrecisionOptimizer,
 )
+from hyper_parallel.components.optim.quantized_parameters import prepare_quantized_parameters
 from hyper_parallel.trainer.runtime import fsdp as fsdp_runtime
 from hyper_parallel.trainer.runtime import model_integration as model_integration_runtime
 from hyper_parallel.trainer.runtime.data_iterator import HyperIter
@@ -107,6 +113,7 @@ from hyper_parallel.trainer.runtime.device import (  # pylint: disable=syntax-er
     synchronize,
 )
 
+from hyper_parallel.trainer.runtime.monitor.session import MonitorSession
 from hyper_parallel.trainer.callbacks import (
     EnvironMeterCallback,
     EvaluateCallback,
@@ -114,7 +121,6 @@ from hyper_parallel.trainer.callbacks import (
     LoggingCallback,
     ProfilerCallback,
     StressDetectCallback,
-    TqdmCallback,
     CheckpointerCallback,
     TrainerState,
 )
@@ -128,6 +134,17 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _uses_quantized_weights(config: TrainerConfig) -> bool:
+    """Resolve persistent weight management from active configuration declarations."""
+    if config.training.low_precision.enabled:
+        return True
+    return any(
+        entry.replace is not None and entry.replace.kind == "module" and entry.when != "low_precision"
+        and getattr(entry.replace.implementation, "uses_quantization", False)
+        for entry in getattr(config, "plan_overrides", ())
+    )
 
 if TYPE_CHECKING:
     from hyper_parallel.compile.compiler import GraphCompiler
@@ -188,6 +205,22 @@ def _attach_optimizer_swap(optimizer: Any, config: OptimizerSwapConfig) -> Any:
     return optimizer
 
 
+def _add_model_extra_metrics(
+    trainer: BaseTrainer, outputs: ModelOutput, loss_dict: dict[str, torch.Tensor],
+) -> None:
+    """Append model diagnostics without replacing the aggregated losses."""
+    extra_metrics = getattr(outputs, "extra_metrics", None)
+    if extra_metrics is None:
+        model = getattr(trainer, "model", None)
+        extra_metrics = getattr(model, "pending_extra_metrics", None)
+        if extra_metrics is not None:
+            model.pending_extra_metrics = None
+    if extra_metrics:
+        for name, value in extra_metrics.items():
+            if name not in loss_dict:
+                loss_dict[name] = value.detach().float()
+
+
 class BaseTrainer(Stateful, ABC):
     """
     Base trainer class for distributed model training.
@@ -211,7 +244,7 @@ class BaseTrainer(Stateful, ABC):
     Callback Hooks:
         The trainer calls callback methods at various stages:
         - evaluate_callback: evaluation callback
-        - trace_callback: tracing callback (meter, wandb, tqdm, profile)
+        - environ_meter_callback: shared step metrics and monitor finalization
         - checkpoint_callback: checkpointing callback
     """
 
@@ -248,6 +281,7 @@ class BaseTrainer(Stateful, ABC):
     # Model
     model: PreTrainedModel = None
     model_parts: Optional[List[torch.nn.Module]] = None
+    pipeline_runtime: Optional[TrainerPipeline] = None
     hsdp_model_parts: List[torch.nn.Module] = []
     fsdp_runtime_diagnostics: Optional[fsdp_runtime.FSDPRuntimeDiagnostics] = None
     model_integration: Optional[model_integration_runtime.ModelIntegrationSession] = None
@@ -268,7 +302,7 @@ class BaseTrainer(Stateful, ABC):
 
     # # Runtime metrics, controlled by trace_callback
     # environ_meter: helper.EnvironMeter  # see in trace_callback.EnvironMeterCallback
-    # step_env_metrics: Dict[str, Any]  # mfu, flops, tokens, etc
+    # step_env_metrics: Dict[str, Any]  # flops, tokens, etc
     # step_train_metrics: Dict[str, Any]  # loss, grad_norm, lr, etc
 
     # # Checkpointer
@@ -299,6 +333,7 @@ class BaseTrainer(Stateful, ABC):
         # ``_build_distributed_setup`` remains a reserved backend hook; the
         # trainer only defines its contract here.
         self._setup()
+        timers = get_timers()
         memory_profiler.reset(
             self.config.memory,
             global_rank=self.global_rank,
@@ -322,12 +357,14 @@ class BaseTrainer(Stateful, ABC):
         self._build_loss()
 
         # Build trainer-owned data components after the model finalizes parameters and sharding.
+        timers("data_build").start()
         self._build_model_assets()
         self._build_data_transform()
         self._build_dataset()
         self._build_collate_fn()
         self._build_dataloader()
         self._compute_train_iters()
+        timers("data_build").stop()
 
         self._build_optimizer()
         self.model_integration.attach_optimizer(self.optimizer)
@@ -339,19 +376,23 @@ class BaseTrainer(Stateful, ABC):
         """Initialize logging, distributed state, and the local device."""
         # log args
         setup_logging()
+        timers = configure_timers(self.config.monitor.enabled)
+        self.monitor = MonitorSession(self)
 
         # Initialize distributed process group
         backend = getattr(self.config.training, "backend", "nccl")
         if backend == "hccl" and self.config.training.enable_full_determinism:
             # HCCL reads this when creating communicators, before set_seed runs below.
             os.environ["HCCL_DETERMINISTIC"] = "true"
+        timers("distributed_init").start()
         initialize_distributed(backend=backend)
+        timers("distributed_init").stop()
 
         self.local_rank = get_local_rank_safe()
         self.global_rank = get_global_rank_safe()
         self.world_size = get_world_size_safe()
-        if self.config.debug.check_dataset:
-            enable_dataset_logging(self.config.debug.check_dataset)
+        if self.config.monitor.enabled and self.config.monitor.datasets.log_level:
+            enable_dataset_logging(self.config.monitor.datasets.log_level)
 
         if self.config.training.seed is None:
             self.config.training.seed = self.default_seed
@@ -372,11 +413,15 @@ class BaseTrainer(Stateful, ABC):
         # Register distributed_setup; the Trainer-side desugar fills its
         # normalized plan_overrides/module_replacements (05 §15.2.6) so the
         # AutoModels build pipeline never sees raw YAML PlanOverride DTOs.
+        timers("process_groups").start()
         self.distributed_setup = create_distributed_setup_from_config(self.config)
+        timers("process_groups").stop()
         normalize_distributed_setup_overrides(self.distributed_setup, self.config)
         self.mesh = self.distributed_setup.mesh_context
         self.device_mesh = self.mesh.device_mesh
         self.dp_cp_mesh = self.mesh.dp_cp_mesh
+
+        self.monitor.initialize()
 
         # Set random seed
         set_seed(self.config.training.seed, self.config.training.enable_full_determinism)
@@ -392,12 +437,26 @@ class BaseTrainer(Stateful, ABC):
         if self.global_rank == 0:
             save_configs(self.config, self.config.checkpoint.checkpoint_dir)
 
+    def _combine_pipeline_chunks(self, build: Callable) -> torch.nn.Module:
+        """Build the remaining virtual stages and register the rank's training parameters."""
+        local_count = self.config.pipeline.local_stage_count
+        if local_count == 1 and self.config.pipeline.schedule != "mpipe":
+            return self.model
+        spec = resolve_model_adapter(self.model).pipeline_parallel()
+        if spec.combine_chunks is None:
+            raise ValueError("The model pipeline adapter must support virtual chunks for interleaved training")
+        parts = [self.model]
+        for index in range(1, local_count):
+            setup = replace(self.distributed_setup, pipeline_chunk_index=index)
+            parts.append(build(distributed_setup=setup))
+        return spec.combine_chunks(tuple(parts), self.mesh.pp_mesh.get_group())
+
     def _build_model(self) -> None:
         """Build the model and derive Trainer-owned runtime state."""
         self.peft_config = self.config.peft
         ops.set_backends(getattr(self.config, "ops", {}))
-        self.model = self.config.model.build(
-            distributed_setup=self.distributed_setup,
+        build = partial(
+            self.config.model.build,
             peft_config=self.peft_config,
             activation_checkpoint=self.config.activation_checkpoint,
             compile_config=self.config.compile,
@@ -405,22 +464,35 @@ class BaseTrainer(Stateful, ABC):
             # item 5); the Trainer no longer patches it afterwards.
             model_init_dtype=self.config.model_init_dtype,
         )
-        self._finalize_model_build()
+        self._finalize_model_build(build)
 
-    def _finalize_model_build(self) -> None:
+    def _finalize_model_build(self, build: Callable) -> None:
         """Validate parameter dtypes and derive Trainer-owned model runtime state."""
+        if self.config.pipeline.schedule == "mpipe" and self.mesh.dp_size != 1:
+            raise ValueError("MPipe currently requires DP1 for variable-image visual FSDP execution")
+        timers = get_timers()
+        timers("model_build").start()
+        self.model = build(distributed_setup=self.distributed_setup)
+        if self.config.accelerator.pp_size > 1 and not self.config.compile.selects_graph_compiler():
+            if getattr(self.model, "_hp_pipeline_partition", None) is None:
+                raise ValueError("Eager Trainer PP requires a model factory that installs a pipeline partition")
+            self.model = self._combine_pipeline_chunks(build)
+        timers("model_build").stop()
         _validate_optimize_dtype(
             self.model,
             fp32_main_params=self.config.optimizer.fp32_main_params,
         )
         self.model_config = self.model.config
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.bind_model()
         if self.global_rank == 0:
             logger.info(
                 "Model config:\n%s",
                 json.dumps(self.model.config.to_dict(), indent=2),
             )
         if self.config.accelerator.loss_parallel:
-            self.model.loss_function = causal_lm_loss_parallel
+            for part in getattr(self.model, "parts", (self.model,)):
+                part.loss_function = causal_lm_loss_parallel
         model_parts = getattr(self.model, "parts", None)
         self.model_parts = list(model_parts) if model_parts is not None else [self.model]
         self.hsdp_model_parts = [
@@ -434,6 +506,7 @@ class BaseTrainer(Stateful, ABC):
             self.global_rank,
             self.mesh,
         )
+
         self.fsdp_runtime_diagnostics = (
             fsdp_runtime.build_fsdp_runtime_diagnostics(self.hsdp_model_parts)
             if getattr(self.config.debug, "check_fsdp_runtime", False)
@@ -457,7 +530,8 @@ class BaseTrainer(Stateful, ABC):
         loss_model_binding_hook = getattr(self.loss_fn, "bind_model", None)
 
         if callable(loss_model_binding_hook):
-            loss_model_binding_hook(self.model, self.distributed_setup)
+            for part in getattr(self.model, "parts", (self.model,)):
+                loss_model_binding_hook(part, self.distributed_setup)
 
     def _build_model_assets(self) -> None:
         """Require a concrete Trainer to build modality-specific model assets."""
@@ -607,9 +681,6 @@ class BaseTrainer(Stateful, ABC):
         if training.epochs is None or training.max_steps is None:
             raise ValueError("Online requires training.epochs and training.max_steps")
 
-        if self.config.dataloader.load_balance is not None:
-            raise ValueError("epochs/max_steps requires a native DataLoader; load_balance retains the legacy plan")
-
         if self.config.dataset.data_config.get("repeat", True) is not True:
             raise ValueError("Online epochs/max_steps requires dataset.data_config.repeat=true")
 
@@ -672,15 +743,21 @@ class BaseTrainer(Stateful, ABC):
         """Build the configured optimizer with the runtime model context."""
         config: TrainerConfig = self.config
         self._optimizer_needs_layouts = False
+        monitor = getattr(self, "monitor", None)
+        persistent_quantized_weights = _uses_quantized_weights(config)
         external = get_model_external_state(self.model)
 
         if external is not None:
+            if persistent_quantized_weights:
+                raise ValueError("Quantized weights require the native FSDP optimizer path")
             def wrap_dense(dense_raw: Any) -> Any:
                 """Wrap dense parameters in FP32 main and optional state swap.
 
                 Args:
                     dense_raw: Constructed dense optimizer.
                 """
+                if monitor is not None:
+                    monitor.bind_optimizer(dense_raw)
                 dense = (
                     Float16OptimizerWithFloat16Params(dense_raw, self.model)
                     if config.optimizer.fp32_main_params else dense_raw
@@ -695,24 +772,23 @@ class BaseTrainer(Stateful, ABC):
             return
 
         optimizer = config.optimizer.target.build(model=self.model).get_optimizer()
+        if monitor is not None:
+            monitor.bind_optimizer(optimizer)
+        if persistent_quantized_weights and config.compile.selects_graph_compiler():
+            raise ValueError("Quantized weights require eager FSDP parameter management")
         if config.compile.selects_graph_compiler() and (
                 config.optimizer.fp32_main_params
                 or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
             if config.optimizer.swap.enabled:
                 raise ValueError("optimizer.swap.enabled is unsupported with deferred graph optimizer binding")
-            if config.checkpoint.restore_from is not None and config.checkpoint.restore_optimizer:
-                raise ValueError(
-                    "GraphCompiler cannot restore optimizer state for Muon or optimizer.fp32_main_params "
-                    "before parameter layouts are bound; set checkpoint.restore_optimizer=false "
-                    "to load model weights without optimizer state"
-                )
             optimizer.defer_parameter_binding()
             self._optimizer_needs_layouts = True
         self.optimizer = (
             Float16OptimizerWithFloat16Params(optimizer, self.model)
             if config.optimizer.fp32_main_params else optimizer
         )
-
+        if persistent_quantized_weights:
+            prepare_quantized_parameters(self.model)
         # Swap is attached after the fp32 main-parameter wrap so leaf optimizers
         # already reference their final parameters, and the lr scheduler built
         # right after reads the wrapped ``self.optimizer.param_groups``.
@@ -797,9 +873,10 @@ class BaseTrainer(Stateful, ABC):
             tp_group=self.device_mesh["tp"].get_group() if self.mesh.sequence_parallel else None,
         )
         self.state = TrainerState()
-        # Raw AUX is not normalized with the backward loss; average its observations.
-        self.environ_meter_callback = EnvironMeterCallback(self, microbatch_mean_metrics=("router_aux_loss",))
-        self.tqdm_callback = TqdmCallback(self)
+        adapter = resolve_model_adapter(self.model)
+        self.environ_meter_callback = EnvironMeterCallback(
+            self, microbatch_sum_metrics=() if adapter is None else adapter.microbatch_sum_metrics,
+        )
         self.logging_callback = LoggingCallback(self)
         self.evaluate_callback = EvaluateCallback(self)
         self.garbage_collection_callback = GarbageCollectionCallback(self)
@@ -807,7 +884,6 @@ class BaseTrainer(Stateful, ABC):
         self._callbacks = [
             self.environ_meter_callback,
             self.logging_callback,
-            self.tqdm_callback,
             self.evaluate_callback,
             self.garbage_collection_callback,
             self.profiler_callback,
@@ -838,11 +914,15 @@ class BaseTrainer(Stateful, ABC):
         # If collectives are required, process recovery must be adapted for that scenario.
         for callback in self._callbacks:
             callback.on_train_begin(self.state)
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.start_output()
 
     def on_train_end(self) -> None:
         """Run all registered callbacks at the end of training."""
         for callback in self._callbacks:
             callback.on_train_end(self.state)
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.close()
 
     def on_epoch_begin(self) -> None:
         """Run all registered callbacks at the start of an epoch."""
@@ -856,6 +936,10 @@ class BaseTrainer(Stateful, ABC):
 
     def on_step_begin(self, **kwargs: Any) -> None:
         """Run all registered callbacks at the start of a training step."""
+        step = self.state.global_step if "micro_batches" in kwargs else self.state.global_step + 1
+        get_timers().step = step
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.begin_step(step)
         for callback in self._callbacks:
             callback.on_step_begin(self.state, **kwargs)
 
@@ -866,6 +950,9 @@ class BaseTrainer(Stateful, ABC):
             micro_batch: Prepared inputs for the current micro step.
             **kwargs: Additional callback context.
         """
+        monitor = getattr(self, "monitor", None)
+        if monitor is not None:
+            monitor.forward_active = True
         for callback in self._callbacks:
             callback.on_micro_step_begin(self.state, micro_batch, **kwargs)
 
@@ -945,6 +1032,10 @@ class BaseTrainer(Stateful, ABC):
 
         # chunk_mbs_config = getattr(self.config.training, "chunk_mbs_config", None)
         # self._chunk_mbs_ranges = build_chunk_mbs_ranges(micro_batch, chunk_mbs_config)
+        if getattr(self, "monitor", None) is not None and "input_ids" in micro_batch:
+            # Text get-batch records the canonical source before its distributed transfer.
+            if not hasattr(self, "get_batch"):
+                self.monitor.record_component("dataset", self, {"batch": micro_batch})
         micro_batch = {k: _to_device(v) for k, v in micro_batch.items()}  # type: ignore
         # if getattr(self, "LOG_SAMPLE", True):
         #     self.LOG_SAMPLE = False
@@ -965,6 +1056,9 @@ class BaseTrainer(Stateful, ABC):
         Returns:
             Backward loss and named globally aggregated loss values.
         """
+        monitor = getattr(self, "monitor", None)
+        if monitor is not None and not torch.compiler.is_compiling():
+            monitor.forward_active = False
         # The default empty-shard guard must use the same aligned supervision
         # count as loss weighting, including already-shifted packed targets.
         if isinstance(self.loss_fn, ModelOutputLoss):
@@ -974,6 +1068,9 @@ class BaseTrainer(Stateful, ABC):
             )
         else:
             local_loss = self.loss_fn(model_output=outputs, labels=labels)
+        if (monitor is not None and getattr(self, "graph_compiler", None) is None
+                and not torch.compiler.is_compiling()):
+            monitor.record_loss(local_loss, current_token_counts)
         # Names are static graph metadata; diagnostics added below are not losses.
         self.loss_names = tuple(local_loss) if isinstance(local_loss, dict) else ("foundation_loss",)
         # Every foundation-family objective receives the same external token weight.
@@ -991,17 +1088,8 @@ class BaseTrainer(Stateful, ABC):
             device_mesh=self.mesh,
         )
         loss = torch.stack(list(loss_dict.values())).sum()
-        # Model-declared extra metrics join the logged mapping only after
-        # the backward loss is fixed: log-only, never part of the loss.
-        extra_metrics = getattr(outputs, "extra_metrics", None)
-        if extra_metrics is None:
-            model_ref = getattr(self, "model", None)
-            extra_metrics = getattr(model_ref, "pending_extra_metrics", None)
-            if extra_metrics is not None:
-                model_ref.pending_extra_metrics = None
-        if extra_metrics:
-            for name, value in extra_metrics.items():
-                loss_dict[name] = value.detach().float()
+        # Finalize the backward loss before appending log-only diagnostics.
+        _add_model_extra_metrics(self, outputs, loss_dict)
         # Log-only outputs share the eager/graph path without entering backward loss.
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
@@ -1111,6 +1199,19 @@ class BaseTrainer(Stateful, ABC):
 
             del micro_batch
             return loss, loss_dict
+
+    def pipeline_forward_backward(
+            self, batches: Iterator[tuple[dict, dict]], count: int,
+    ) -> tuple[float, dict[str, float]]:
+        """Run one optimizer step through the model-owned pipeline partition.
+
+        Args:
+            batches: Model and loss inputs for the local data-parallel replica.
+            count: Number of microbatches to schedule.
+        """
+        if self.pipeline_runtime is None:
+            self.pipeline_runtime = TrainerPipeline(self)
+        return self.pipeline_runtime.run(batches, count)
 
     def model_reshard(self, micro_step: int, num_micro_steps: int) -> None:
         """Reshard model after backward pass; policy lives in ``runtime/fsdp.py``.
@@ -1278,15 +1379,16 @@ class BaseTrainer(Stateful, ABC):
         external = get_model_external_state(self.model)
 
         if external is not None:
-            preparation = external.prepare_optimizer_step(max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
+            preparation = external.prepare_optimizer_step(
+                max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
             self.model_integration.after_clip(preparation.post_clip_norm)
             return preparation.global_norm
-
         grad_norm: Any = 0.0
         post_clip_norm = None
         compiler = getattr(self, "graph_compiler", None)
         clip_kwargs = {"parameter_layouts": compiler.parameter_layouts} if compiler is not None else {}
-
+        if self.pipeline_runtime is not None:
+            clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
         if max_grad_norm > 0:
             grad_norm = clip_grad_norm_(self.model, max_grad_norm, **clip_kwargs)
 
@@ -1387,25 +1489,32 @@ class BaseTrainer(Stateful, ABC):
         synchronize()
 
         metrics = StepMetricAccumulator(
-            defer=getattr(self.config.training, "defer_microbatch_metrics", False),
+            defer=getattr(getattr(self.config, "training", None), "defer_microbatch_metrics", False),
         )
 
         # token num for fixed_ce_loss in postforward
         self.begin_loss_step()
         num_micro_steps = len(micro_batches)
-        # forward and backward pass with gradient_accumulationsteps
-        for micro_step, micro_batch in enumerate(micro_batches):
-            self.model_reshard(micro_step, num_micro_steps)
-            self._configure_fsdp_gradient_sync(micro_step, num_micro_steps)
-            self.begin_fsdp_runtime_diagnostics(micro_step)
-            loss: torch.Tensor
-            loss_dict: Dict[str, torch.Tensor]
-            # token num for fixed_ce_loss in postforward
-            self.current_token_counts = count_loss_token(micro_batch)
-            loss, loss_dict = self.forward_backward_step(micro_batch)
-            self.on_micro_step_end(loss_dict)
+        if getattr(self.model, "_hp_pipeline_partition", None) is not None:
+            batches = ((batch, {name: batch[name] for name in ("labels", "shift_labels", "loss_mask")
+                                if name in batch}) for batch in micro_batches)
+            total_loss, total_loss_dict = self.pipeline_forward_backward(batches, num_micro_steps)
+            metrics.total_loss = total_loss
+            metrics.total_named.update(total_loss_dict)
+        else:
+            # forward and backward pass with gradient_accumulationsteps
+            for micro_step, micro_batch in enumerate(micro_batches):
+                self.model_reshard(micro_step, num_micro_steps)
+                self._configure_fsdp_gradient_sync(micro_step, num_micro_steps)
+                self.begin_fsdp_runtime_diagnostics(micro_step)
+                loss: torch.Tensor
+                loss_dict: Dict[str, torch.Tensor]
+                # token num for fixed_ce_loss in postforward
+                self.current_token_counts = count_loss_token(micro_batch)
+                loss, loss_dict = self.forward_backward_step(micro_batch)
+                self.on_micro_step_end(loss_dict)
 
-            metrics.add(loss, loss_dict)
+                metrics.add(loss, loss_dict)
 
         total_loss, total_loss_dict, grad_norm = self.finish_optimizer_step(metrics)
 
@@ -1440,6 +1549,9 @@ class BaseTrainer(Stateful, ABC):
 
     def destroy_distributed(self) -> None:
         """Synchronize all ranks and tear down the distributed process group."""
+        graph_compiler = getattr(self, "graph_compiler", None)
+        if graph_compiler is not None:
+            graph_compiler.close()
         if not dist.is_available() or not dist.is_initialized():
             return
 
@@ -1517,6 +1629,8 @@ class BaseTrainer(Stateful, ABC):
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
                 self.abort_profilers()
+                if getattr(self, "monitor", None) is not None:
+                    self.monitor.close()
             if isinstance(offload_context, OffloadSession):
                 try:
                     offload_context.close()

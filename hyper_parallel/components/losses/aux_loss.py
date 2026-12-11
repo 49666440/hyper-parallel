@@ -74,7 +74,7 @@ def sequence_load_balancing_loss(
     counts = scores.new_zeros(num_sequences * num_experts).scatter_add(
         0, indices.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
     ).view(num_sequences, num_experts)
-    probability_sum = scores.new_zeros(num_sequences, num_experts).index_add(
+    probability_sum = scores.new_zeros((num_sequences, num_experts)).index_add(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
     for group in sequence_partition_groups:
@@ -149,14 +149,17 @@ _AUX_LOSS_STATE: ContextVar[_AuxLossScaleState | None] = ContextVar("aux_loss_st
 
 
 @contextmanager
-def aux_loss_scale_context() -> Iterator[None]:
+def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
     """Isolate auxiliary gradient scaling for one forward/backward microstep.
 
     Call :func:`bind_aux_loss_scale` on the local scalar task loss before
     weighting it. Keep this context active through backward so checkpoint
     recomputation observes the same scale. Nested contexts are independent.
+
+    Args:
+        scale: Initial gradient multiplier for stages that do not compute the task loss.
     """
-    state = _AuxLossScaleState()
+    state = _AuxLossScaleState(scale=scale)
     token = _AUX_LOSS_STATE.set(state)
     try:
         yield
@@ -233,7 +236,11 @@ class _AuxLossAutoScaler(torch.autograd.Function):
 
     @staticmethod
     def set_loss_scale(scale: torch.Tensor) -> None:
-        """Set the auxiliary-loss gradient scale."""
+        """Set the auxiliary-loss gradient scale.
+
+        Args:
+            scale: Gradient multiplier applied to the auxiliary loss.
+        """
         _AuxLossAutoScaler.main_loss_backward_scale = scale
 
 

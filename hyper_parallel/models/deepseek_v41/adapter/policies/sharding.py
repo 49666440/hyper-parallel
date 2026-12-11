@@ -87,7 +87,11 @@ def get_fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
             module_fqn for module_fqn in ("model.embed_tokens", "lm_head")
             if module_by_fqn.get(module_fqn) is not None
         )
-    return _get_visual_fsdp_wrap_modules(model) + engram_units + text_units
+    drafter_units = tuple(
+        fqn for fqn in module_by_fqn
+        if fqn.startswith("dspark.stages.") and fqn.count(".") == 2
+    )
+    return _get_visual_fsdp_wrap_modules(model) + engram_units + drafter_units + text_units
 
 
 def get_fsdp_excluded_subtrees(model: Any) -> tuple[str, ...]:

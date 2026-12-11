@@ -203,9 +203,10 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 ("fsdp_allgather_prefetch", "True"),
                 ("fsdp_overlap_grad_reduce", "True"),
                 ("max_in_flight_gb", "0.25"),
-                ("offload_budget_gb", "64.0"),
-                ("offload_prefetch_n_layers", "1"),
                 ("dvm", "False"),
+                ("aclgraph_mode", "'off'"),
+                ("aclgraph_max_capture_regions", "0"),
+                ("aclgraph_min_capture_nodes", "0"),
             ],
         )
 
@@ -250,6 +251,7 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 "DebugConfig",
                 "FSDP2Config",
                 "MemoryConfig",
+                "MonitorConfig",
                 "MixedPrecisionConfig",
                 "ModelIntegrationConfig",
                 "OptimizerConfig",
@@ -263,7 +265,6 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 "Target",
                 "TrainerConfig",
                 "TrainingConfig",
-                "WandbConfig",
                 "save_configs",
                 "CheckpointingConfig",
             ],

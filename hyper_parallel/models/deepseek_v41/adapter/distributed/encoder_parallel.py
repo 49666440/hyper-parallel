@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, NamedTuple, Sequence
 
 import torch
 from torch import nn
@@ -86,23 +86,30 @@ def _offsets_valid(values: Sequence[int], patch_count: int) -> bool:
             and all(left <= right for left, right in zip(values, values[1:])))
 
 
-def _invalid_image_items(vit_hw: torch.Tensor, llm_hw: torch.Tensor,
-                         indices: torch.Tensor, starts: torch.Tensor,
-                         offsets: Sequence[int]) -> list[int]:
+class _ImageMetadata(NamedTuple):
+    """Host values shared by image validation and work-item construction."""
+
+    offsets: tuple[int, ...]
+    vit_hw: tuple[tuple[int, int], ...] = ()
+    llm_hw: tuple[tuple[int, int], ...] = ()
+    indices: tuple[int, ...] = ()
+    starts: tuple[int, ...] = ()
+
+
+def _invalid_image_items(metadata: _ImageMetadata) -> list[int]:
     """Locate image records whose grid or decoder metadata is invalid."""
     invalid = []
-    for index in range(vit_hw.shape[0]):
-        vit_h, vit_w = (int(value) for value in vit_hw[index])
-        llm_h, llm_w = (int(value) for value in llm_hw[index])
+    for index, (vit_h, vit_w) in enumerate(metadata.vit_hw):
+        llm_h, llm_w = metadata.llm_hw[index]
         if (min(vit_h, vit_w, llm_h, llm_w) <= 0
-                or offsets[index + 1] - offsets[index] != vit_h * vit_w
-                or int(indices[index]) != 0 or int(starts[index]) < 0):
+                or metadata.offsets[index + 1] - metadata.offsets[index] != vit_h * vit_w
+                or metadata.indices[index] != 0 or metadata.starts[index] < 0):
             invalid.append(index)
     return invalid
 
 
-def _validate_image_bundle(batch: Mapping[str, Any]) -> int:
-    """Validate image metadata tensors and return the image count."""
+def _validate_image_bundle(batch: Mapping[str, Any]) -> _ImageMetadata:
+    """Validate image tensors and retain their bulk-read host metadata."""
     non_tensors = [name for name in _IMAGE_FIELDS if not torch.is_tensor(batch[name])]
     if non_tensors:
         raise ValueError(f"image metadata must be tensors; non_tensors={non_tensors}")
@@ -114,15 +121,25 @@ def _validate_image_bundle(batch: Mapping[str, Any]) -> int:
     starts = batch["image_token_starts"].reshape(-1)
     count = int(vit_hw.shape[0]) if vit_hw.ndim == 2 else -1
     shapes_valid = _bundle_shapes_valid(pixels, offsets, vit_hw, llm_hw, indices, starts, count)
-    offset_values = [int(value) for value in offsets] if shapes_valid else []
+    offset_values = tuple(map(int, offsets.tolist())) if shapes_valid else ()
     offsets_valid = shapes_valid and _offsets_valid(offset_values, pixels.shape[0])
-    invalid = _invalid_image_items(vit_hw, llm_hw, indices, starts, offset_values) if offsets_valid else []
+    metadata = _ImageMetadata(offsets=offset_values)
+    if offsets_valid:
+        # Bulk reads avoid per-image Tensor indexing and scalar dispatch in the training thread.
+        metadata = _ImageMetadata(
+            offsets=offset_values,
+            vit_hw=tuple((int(height), int(width)) for height, width in vit_hw.tolist()),
+            llm_hw=tuple((int(height), int(width)) for height, width in llm_hw.tolist()),
+            indices=tuple(map(int, indices.tolist())),
+            starts=tuple(map(int, starts.tolist())),
+        )
+    invalid = _invalid_image_items(metadata) if offsets_valid else []
     if not shapes_valid or not offsets_valid or invalid:
         raise ValueError(
             "invalid DeepSeek image metadata bundle; "
             f"valid_shapes={shapes_valid}; valid_offsets={offsets_valid}; invalid_items={invalid}"
         )
-    return count
+    return metadata
 
 
 def build_deepseek_v41_work_items(batch: Mapping[str, Any]) -> tuple[EncoderWorkItem, ...]:
@@ -145,18 +162,17 @@ def build_deepseek_v41_work_items(batch: Mapping[str, Any]) -> tuple[EncoderWork
         raise ValueError(f"incomplete DeepSeek image metadata bundle: missing={missing}")
     if batch.get("token_types") is None:
         raise ValueError("DeepSeek image inputs require token_types")
-    count = _validate_image_bundle(batch)
+    metadata = _validate_image_bundle(batch)
     items = []
-    for index in range(count):
-        vit_h, vit_w = (int(value) for value in batch["image_vit_grid_hw"][index])
-        llm_h, llm_w = (int(value) for value in batch["image_llm_grid_hw"][index])
+    for index, (vit_h, vit_w) in enumerate(metadata.vit_hw):
+        llm_h, llm_w = metadata.llm_hw[index]
         items.append(EncoderWorkItem(
-            item_id=index, batch_index=int(batch["image_batch_indices"][index]),
+            item_id=index, batch_index=metadata.indices[index],
             sequence_length=vit_h * vit_w, output_rows=llm_h * llm_w,
-            decoder_token_start=int(batch["image_token_starts"][index]),
+            decoder_token_start=metadata.starts[index],
             decoder_token_length=llm_h * (llm_w + 1) + 2,
-            payload_start=int(batch["image_patch_offsets"][index]),
-            payload_stop=int(batch["image_patch_offsets"][index + 1]),
+            payload_start=metadata.offsets[index],
+            payload_stop=metadata.offsets[index + 1],
             metadata={"vit_hw": (vit_h, vit_w), "llm_hw": (llm_h, llm_w)},
         ))
     return tuple(items)

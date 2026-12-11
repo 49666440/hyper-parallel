@@ -224,6 +224,37 @@ for nested callback configuration and Engram parameter groups. The examples
 configure optimizer hyperparameters; they do not reproduce the report's full
 training schedule. Resume with the same optimizer partition and head layout.
 
+## Muon AllGather overlap
+
+Enable with `muon_kwargs={"allgather_overlap": True}`, or
+`muon_config.muon_allgather_overlap: true` in YAML. The default is disabled.
+
+Sharded Muon overlaps the next round's AllGather and the previous round's
+update All-to-All on a communication stream with the current round's
+Newton–Schulz computation. Each round contains at most one parameter per
+compute owner. Existing ownership, multidimensional and uneven shard
+reconstruction are preserved, and gather buffers are reused. All-to-All scatters
+only the destination shards, reversing the gather stages for multidimensional
+layouts; receivers do not reconstruct full updates. Shard updates
+complete before post-update callbacks, HSDP replica synchronization or swap
+offload consume them.
+
+Ordinary Muon steps finish local Newton–Schulz work first, then pipeline the
+assignments that need AllGather. Dense and expert parameters share one Muon;
+each assignment supplies its own shard groups and layout. Momentum is prepared
+one shard task ahead using the original assignment boundaries. Callbacks and
+replica broadcasts run in their original order after the streams join. The state
+swap adapter retains its unit schedule and reuses the same shard-round executor.
+
+Cross-assignment scheduling requires parameters, gradients and existing momentum to reside
+on one CUDA/NPU device. CPU, parameter offload and steps without shard
+communication retain the original schedule. NS settings stay the same, but changed matrix batch
+composition can introduce low-precision rounding differences. Custom
+NS/reshape/transform callbacks must tolerate different batch composition.
+Per-parameter scheduling can reduce small-matrix batching efficiency; measure
+performance on the actual workload. Recreate this runtime option on checkpoint
+restore; streams and buffers are not checkpointed.
+
 ## Optional Gram Newton-Schulz backend
 
 Set `muon_ns_backend` to select Gram NS with Quack acceleration:

@@ -194,6 +194,31 @@ for nested callback configuration and Engram parameter groups. The examples
 configure optimizer hyperparameters; they do not reproduce the report's full
 training schedule. Resume with the same optimizer partition and head layout.
 
+## Muon AllGather 流水重叠
+
+通过 `muon_kwargs={"allgather_overlap": True}`，或 YAML 的
+`muon_config.muon_allgather_overlap: true` 开启。默认关闭。
+
+分片 Muon 在独立通信流中执行下一轮 AllGather 和上一轮更新 All-to-All，
+与当前轮 Newton–Schulz 计算重叠。每轮每个计算 owner 最多处理一个参数；
+沿用现有 owner 分配、多维分片与不均匀 shard 重建，并复用 gather 缓冲。
+All-to-All 仅发送目标 rank 所需的 shard，多维布局按 AllGather 的逆序逐维分发，
+接收端无需重建完整更新。HSDP 副本同步继续使用广播。
+参数更新完成后才执行原有 post-update callback、HSDP 副本同步或 swap 卸载。
+
+普通 Muon step 先完成无需 AllGather 的本地 Newton–Schulz，再将需要 AllGather 的
+assignment 接入连续流水线。Dense 和 expert 共用一个 Muon，各 assignment
+使用自己的 shard 通信组与布局。Momentum 沿用原 assignment 调用边界，
+仅提前准备下一个分片任务。流汇合后，按原顺序执行 callback 和副本广播。
+状态 swap adapter 保留自己的 unit 调度，复用同一套分片轮次执行逻辑。
+
+跨 assignment 调度要求参数、梯度和已有 momentum 均驻留同一个 CUDA/NPU 设备。
+CPU、参数卸载以及完全无需 shard 通信的 step 保留原调度。
+NS 的数学配置保持一致，但矩阵批次组成改变，可能产生低精度舍入差异；
+自定义 NS/reshape/transform 回调必须支持不同的批次组成。
+逐参数调度也可能降低小矩阵的批量计算效率，应在实际模型上验证性能。
+恢复 checkpoint 时需重新提供该运行时选项，通信流和缓冲不保存到 checkpoint。
+
 ## 可选 Gram Newton-Schulz 后端
 
 通过 `muon_ns_backend` 选择带 Quack 加速的 Gram NS：

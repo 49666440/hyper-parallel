@@ -16,8 +16,9 @@
 """Unit tests for the Muon optimizer."""
 
 from contextlib import nullcontext
-from typing import Tuple, Union
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from typing import Any, Tuple, Union
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -30,14 +31,17 @@ from hyper_parallel.core.optimizer import muon_shard
 from hyper_parallel.core.optimizer.muon import (
     Muon,
     NSInputTransform,
+    _MuonPipelineTask,
     _NS_ASYM5_COEFFS,
     _NS_LEGACY_COEFFS,
     zeropower_via_newtonschulz5,
 )
 from hyper_parallel.core.optimizer.muon_shard import build_param_shard_metadata_for_group, chunk_update_by_layout
 from hyper_parallel.core.optimizer.optimizer import BaseDistributedOptimizer
+from hyper_parallel.core.optimizer import get_hyper_optimizer
 from hyper_parallel.core.optimizer.sharding_category import CommDomainKey, HSDPCommGroup, ParamLayoutSpec, ParamRecord
 from hyper_parallel.tools.dryrun.patches.trainer.optimizer import install_optimizer_patches
+from tests.common.mark_utils import arg_mark
 
 
 def _plain_ns_group(**overrides):
@@ -470,3 +474,370 @@ def test_fake_subgroup_creation_uses_local_rank_membership():
     assert result is subgroup
     new_group.assert_called_once_with(ranks=[0, 1], use_local_synchronization=True)
     all_gather.assert_not_called()
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_muon_overlap_requires_boolean(value):
+    """Feature: Muon communication overlap.
+
+        Description: Reject ambiguous runtime switches before building communication groups.
+        Expectation: Updates and stream or collective boundaries satisfy the asserted contract.
+    """
+    with pytest.raises(ValueError, match="allgather_overlap must be a bool"):
+        Muon([torch.nn.Parameter(torch.ones(2, 2))], allgather_overlap=value)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+def test_muon_overlap_factory_and_cpu_fallback():
+    """Feature: Muon communication overlap.
+
+        Description: YAML-prefixed options reach Muon while CPU updates retain their trajectory.
+        Expectation: Updates and stream or collective boundaries satisfy the asserted contract.
+    """
+    models = [torch.nn.Linear(4, 4, bias=False) for _ in range(2)]
+    models[1].load_state_dict(models[0].state_dict())
+    optimizers = [
+        get_hyper_optimizer(model, list(model.parameters()), [], muon_kwargs={"muon_allgather_overlap": enabled})
+        for model, enabled in zip(models, (False, True))
+    ]
+    assert optimizers[1].optimizer.allgather_overlap is True
+    assert optimizers[0].optimizer.allgather_overlap is False
+    for step in range(3):
+        for model, optimizer in zip(models, optimizers):
+            model.weight.grad = torch.arange(16, dtype=torch.float32).view(4, 4) + step
+            assert optimizer.optimizer._allgather_overlap_device([model.weight], {}) is None
+            optimizer.step()
+        torch.testing.assert_close(models[0].weight, models[1].weight, rtol=0, atol=0)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+@pytest.mark.parametrize("device_available, shard_size", [(True, 2), (False, 2), (True, 1)])
+def test_muon_overlap_spans_serial_memory_batches(device_available, shard_size):
+    """Feature: Muon communication overlap.
+
+        Description: Keep one pipeline per assignment while serial fallbacks retain memory batches.
+        Expectation: Updates and stream or collective boundaries satisfy the asserted contract.
+    """
+    optimizer = object.__new__(Muon)
+    optimizer._shard_compute_coord = {0: {}}
+    params = [torch.nn.Parameter(torch.ones(4, 4)) for _ in range(6)]
+    assignment = SimpleNamespace(owned_params=params)
+    ns_inputs = {param: torch.ones_like(param) for param in params}
+    batches = [params[index:index + 2] for index in range(0, len(params), 2)]
+    group = _plain_ns_group()
+    device_handle = MagicMock() if device_available else None
+    buffer_cache = {}
+
+    with patch.object(optimizer, "_get_shard_info", return_value=((shard_size,), (0,), (), shard_size)), \
+            patch.object(optimizer, "_allgather_overlap_device", return_value=device_handle), \
+            patch.object(optimizer, "_split_into_memory_safe_batches", return_value=batches) as split, \
+            patch.object(optimizer, "_process_shard_params_pipeline") as pipeline, \
+            patch.object(optimizer, "_gather_and_compute_shard_updates", return_value=({}, {})) as serial, \
+            patch.object(optimizer, "_fused_broadcast_and_apply") as broadcast:
+        optimizer._process_shard_params(group, ns_inputs, [assignment], 0, buffer_cache)
+
+    if device_available and shard_size > 1:
+        pipeline.assert_called_once_with(params, ns_inputs, assignment, {}, group, device_handle)
+        split.assert_not_called()
+        serial.assert_not_called()
+        broadcast.assert_not_called()
+    else:
+        pipeline.assert_not_called()
+        split.assert_called_once_with(params, shard_size=shard_size, min_batch_size=shard_size)
+        assert serial.call_args_list == [
+            call(batch, ns_inputs, assignment, {}, group, buffer_cache) for batch in batches
+        ], f"expected serial batches={batches}, got={serial.call_args_list}"
+        assert broadcast.call_args_list == [
+            call(batch, {}, {}, group, assignment) for batch in batches
+        ], f"expected broadcast batches={batches}, got={broadcast.call_args_list}"
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+@pytest.mark.parametrize("rank", [0, 1, 2])
+def test_muon_overlap_rounds_and_stream_dependencies(rank):
+    """Feature: Muon communication overlap.
+
+        Description: Uneven owner queues and idle ranks use identical collective schedules.
+        Expectation: Updates and stream or collective boundaries satisfy the asserted contract.
+    """
+    optimizer = object.__new__(Muon)
+    optimizer._allgather_comm_streams = {}
+    params = [torch.nn.Parameter(torch.ones(2, 2)) for _ in range(5)]
+    positions = {param: index for index, param in enumerate(params)}
+    owners = {0: (0,), 1: (0,), 2: (1,), 3: (0,), 4: (1,)}
+    assignment = SimpleNamespace(owned_records=[ParamRecord(index, param) for index, param in enumerate(params)])
+    handle = MagicMock()
+    handle.stream.side_effect = lambda _: nullcontext()
+    events = [MagicMock() for _ in range(6)]
+    handle.Event.side_effect = events
+    phases = []
+    caches = []
+
+    def gather(round_params: list, ns_inputs: dict, assign: Any, coords: dict, buffer_cache: dict) -> tuple:
+        """Return gathered test matrices and their compute-owner coordinates."""
+        del ns_inputs, assign
+        indices = [positions[param] for param in round_params]
+        phases.append(("gather", indices))
+        caches.append(buffer_cache)
+        outputs = {param: torch.ones(2, 2) for param in round_params if owners[positions[param]] == (rank,)}
+        return outputs, {param: coords[positions[param]] for param in round_params}
+
+    def compute(inputs: dict, group: dict, assign: Any) -> dict:
+        """Clone owned inputs while recording the NS execution order."""
+        del group, assign
+        phases.append(("compute", [positions[param] for param in inputs]))
+        return {param: tensor.clone() for param, tensor in inputs.items()}
+
+    def scatter(round_params: list, updates: dict, coords: dict, group: dict, assign: Any) -> None:
+        """Check that only the compute owner scatters its updates."""
+        del coords, group, assign
+        phases.append(("alltoall", [positions[param] for param in round_params]))
+        expected = [param for param in round_params if owners[positions[param]] == (rank,)]
+        assert list(updates) == expected, f"expected={expected}, got={list(updates)}"
+
+    with patch.object(optimizer, "_get_shard_info", return_value=((3,), (rank,), (None,), 3)), \
+            patch.object(optimizer, "_gather_shard_inputs", side_effect=gather), \
+            patch.object(optimizer, "_compute_shard_updates", side_effect=compute), \
+            patch.object(optimizer, "_fused_alltoall_and_apply", side_effect=scatter), \
+            patch.object(torch.Tensor, "record_stream"):
+        optimizer._process_shard_params_pipeline(params, {params[0]: torch.ones(2, 2)}, assignment, owners, {}, handle)
+
+    expected_phases = [
+        ("gather", [0, 2]),
+        ("compute", [index for index in (0, 2) if owners[index] == (rank,)]),
+        ("gather", [1, 4]),
+        ("compute", [index for index in (1, 4) if owners[index] == (rank,)]),
+        ("gather", [3]), ("alltoall", [0, 2]),
+        ("compute", [3] if rank == 0 else []),
+        ("alltoall", [1, 4]), ("alltoall", [3]),
+    ]
+    assert phases == expected_phases, f"expected={expected_phases}, got={phases}"
+    assert all(cache is caches[0] for cache in caches), f"expected one cache, got={caches}"
+    assert handle.Event.call_count == 6, f"expected=6, got={handle.Event.call_count}"
+    compute_waits = handle.current_stream.return_value.wait_event.call_args_list
+    comm_waits = handle.Stream.return_value.wait_event.call_args_list
+    assert compute_waits == [call(events[index]) for index in (0, 2, 4)], (
+        f"expected gather events at indices=(0, 2, 4), got={compute_waits}"
+    )
+    assert comm_waits == [call(events[index]) for index in (1, 3, 5)], (
+        f"expected NS events at indices=(1, 3, 5), got={comm_waits}"
+    )
+    for index, event in enumerate(events):
+        stream = handle.current_stream.return_value if index % 2 else handle.Stream.return_value
+        event.record.assert_called_once_with(stream)
+    handle.Stream.return_value.wait_stream.assert_called_once_with(handle.current_stream.return_value)
+    handle.current_stream.return_value.wait_stream.assert_called_once_with(handle.Stream.return_value)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+def test_muon_overlap_failure_joins_communication_stream():
+    """Feature: Muon communication overlap.
+
+        Description: A failed NS callback cannot leave prefetched communication racing the caller.
+        Expectation: Updates and stream or collective boundaries satisfy the asserted contract.
+    """
+    optimizer = object.__new__(Muon)
+    optimizer._allgather_comm_streams = {}
+    param = torch.nn.Parameter(torch.ones(2, 2))
+    assignment = SimpleNamespace(owned_records=[ParamRecord(0, param)])
+    handle = MagicMock()
+    handle.stream.side_effect = lambda _: nullcontext()
+    with patch.object(optimizer, "_get_shard_info", return_value=((2,), (0,), (None,), 2)), \
+            patch.object(optimizer, "_gather_shard_inputs", return_value=({param: torch.ones(2, 2)}, {})), \
+            patch.object(optimizer, "_compute_shard_updates", side_effect=RuntimeError("NS failed")), \
+            patch.object(torch.Tensor, "record_stream"), pytest.raises(RuntimeError, match="NS failed"):
+        optimizer._process_shard_params_pipeline([param], {}, assignment, {0: (0,)}, {}, handle)
+    handle.current_stream.return_value.wait_stream.assert_called_once_with(handle.Stream.return_value)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+def test_muon_assignment_pipeline_matches_serial_updates_and_callback_boundaries():
+    """Feature: Muon communication overlap.
+
+        Description: Local NS runs first while shard assignments share the pipeline and preserve updates.
+        Expectation: Updates and stream or collective boundaries satisfy the asserted contract.
+    """
+    torch.manual_seed(41)
+    initial = [torch.randn(4, 4) for _ in range(5)]
+    models = [[torch.nn.Parameter(value.clone()) for value in initial] for _ in range(2)]
+    events = [[], []]
+    optimizers = []
+    assignments_by_optimizer = []
+    for model, log in zip(models, events):
+        positions = {id(param): index for index, param in enumerate(model)}
+        for index, param in enumerate(model):
+            param.model_name = str(index)
+
+        def callback(param: torch.nn.Parameter, local: torch.Tensor, context: Any, log: list = log) -> None:
+            """Record callback order and modify the local parameter."""
+            del context
+            log.append(("callback", param.model_name))
+            local.add_(1e-5)
+
+        optimizer = Muon(model, lr=0.01, ns_steps=1, weight_decay=0.1, post_update_fn=callback)
+        assignments = [
+            SimpleNamespace(owned_params=params, owned_records=[ParamRecord(positions[id(p)], p) for p in params],
+                            is_shard=is_shard)
+            for params, is_shard in [([model[2], model[3]], False), ([model[0]], True), ([model[1]], True), ([], False)]
+        ]
+        optimizer._hsdp_assignment_batches = {0: {
+            "no_comm": [model[4]], "batch_groups": [{"sub_batches": assignments}],
+        }}
+        optimizer._shard_compute_coord = {0: {0: (0,), 1: (0,)}}
+        optimizers.append(optimizer)
+        assignments_by_optimizer.append(assignments)
+
+    for step in range(3):
+        gradients = [torch.randn_like(value) for value in initial]
+        for enabled, (model, optimizer, log, assignments) in enumerate(zip(
+                models, optimizers, events, assignments_by_optimizer)):
+            log.clear()
+            for param, gradient in zip(model, gradients):
+                param.grad = gradient.clone()
+            handle = MagicMock()
+            handle.stream.side_effect = lambda _: nullcontext()
+            handle.current_stream.return_value.wait_stream.side_effect = lambda _: log.append(("join",))
+            broadcaster = MagicMock()
+            broadcaster.flush_group.side_effect = lambda assign: log.append(("replica", id(assign)))
+
+            def gather(params: list, ns_inputs: dict, assign: Any, coords: dict, cache: dict) -> tuple:
+                """Return gathered test matrices and their compute-owner coordinates."""
+                del assign, coords, cache
+                log.append(("gather", params[0].model_name))
+                return {p: ns_inputs[p].clone() for p in params}, {p: (0,) for p in params}
+
+            def apply(params: list, updates: dict, coords: dict, group: dict, assign: Any) -> None:
+                """Apply test updates and record the communication boundary."""
+                del coords, assign
+                log.append(("broadcast", params[0].model_name))
+                for param in params:
+                    param.mul_(1 - group["lr"] * group["weight_decay"])
+                    param.add_(updates[param], alpha=-group["lr"])
+
+            local_compute = optimizer._process_unshard_params
+
+            def run_local(group: dict, inputs: dict) -> None:
+                """Record local NS work before invoking the original implementation."""
+                log.append(("local", tuple(p.model_name for p in inputs)))
+                local_compute(group, inputs)
+
+            with patch.object(optimizer, "_overlap_step_device", return_value=handle if enabled else None), \
+                    patch.object(optimizer, "_get_shard_info", return_value=((2,), (0,), (), 2)), \
+                    patch.object(optimizer, "_gather_shard_inputs", side_effect=gather), \
+                    patch.object(optimizer, "_fused_broadcast_and_apply", side_effect=apply), \
+                    patch.object(optimizer, "_fused_alltoall_and_apply", side_effect=apply), \
+                    patch.object(optimizer, "_process_unshard_params", side_effect=run_local), \
+                    patch("hyper_parallel.core.optimizer.muon.AsyncReplicateBroadcaster", return_value=broadcaster), \
+                    patch.object(torch.Tensor, "record_stream"):
+                optimizer.step()
+
+            assert [event for event in log if event[0] == "callback"] == [
+                ("callback", name) for name in ["4", "2", "3", "0", "1"]
+            ], f"unexpected callback order at step={step}: {log}"
+            assert [event for event in log if event[0] == "replica"] == [
+                ("replica", id(assignment)) for assignment in assignments
+            ], f"unexpected replica order at step={step}: {log}"
+            if enabled:
+                assert log.index(("local", ("4",))) < log.index(("gather", "0")), f"local NS not first: {log}"
+                assert log.index(("local", ("2", "3"))) < log.index(("gather", "0")), (
+                    f"local expert NS not first: {log}"
+                )
+                assert log.index(("gather", "1")) < log.index(("broadcast", "0")), f"pipeline drained: {log}"
+                assert log.index(("join",)) < log.index(("callback", "4")), f"callback precedes writes: {log}"
+            broadcaster.wait_all.assert_called_once()
+
+        for left, right in zip(*models):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+            torch.testing.assert_close(
+                optimizers[0].state[left]["momentum_buffer"], optimizers[1].state[right]["momentum_buffer"],
+                rtol=0, atol=0,
+            )
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+def test_muon_assignment_pipeline_prefetch_failure_joins_communication_stream():
+    """Feature: Muon communication overlap.
+
+        Description: A failing next-assignment preparation must join already issued communication.
+        Expectation: Updates and stream or collective boundaries satisfy the asserted contract.
+    """
+    optimizer = object.__new__(Muon)
+    optimizer._allgather_comm_streams = {}
+    shard_param = torch.nn.Parameter(torch.ones(2, 2))
+    next_param = torch.nn.Parameter(torch.ones(2, 2))
+    assignment = SimpleNamespace(owned_params=[shard_param])
+    shard_task = _MuonPipelineTask({}, [shard_param], assignment, {})
+    next_assignment = SimpleNamespace(owned_params=[next_param])
+    next_task = _MuonPipelineTask({}, [next_param], next_assignment, {})
+    handle = MagicMock()
+    handle.stream.side_effect = lambda _: nullcontext()
+    with patch.object(optimizer, "_gather_shard_inputs", return_value=({shard_param: torch.ones(2, 2)}, {})), \
+            patch.object(optimizer, "_update_muon_momentum", side_effect=RuntimeError("momentum failed")), \
+            patch.object(torch.Tensor, "record_stream"), pytest.raises(RuntimeError, match="momentum failed"):
+        optimizer._run_muon_pipeline(
+            [shard_task, next_task], handle, {shard_task.key: ({shard_param: torch.ones(2, 2)}, None)},
+        )
+    handle.current_stream.return_value.wait_stream.assert_called_once_with(handle.Stream.return_value)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+@pytest.mark.parametrize("rank", [0, 1, 2])
+@pytest.mark.parametrize("tensor_dim,split_sizes", [(0, (2, 2, 1)), (1, (1, 1, 1)), (0, (1, 0, 0))])
+def test_muon_alltoall_update_stage_scatter_and_wait(rank, tensor_dim, split_sizes):
+    """Feature: Muon communication overlap.
+
+        Description: Scatter exact shards from multiple owners, including idle and empty ranks.
+        Expectation: Updates and stream or collective boundaries satisfy the asserted contract.
+    """
+    optimizer = object.__new__(Muon)
+    shape = (sum(split_sizes), 3) if tensor_dim == 0 else (5, sum(split_sizes))
+    params = [torch.nn.Parameter(torch.zeros(shape)) for _ in range(3)]
+    coords = {param: (owner,) for param, owner in zip(params, [1, 0, 1])}
+    full_updates = {
+        param: (torch.arange(param.numel()).view(shape) + index * 20).to(torch.bfloat16)
+        for index, param in enumerate(params)
+    }
+    rank_shapes = tuple(
+        (size, shape[1]) if tensor_dim == 0 else (shape[0], size) for size in split_sizes
+    )
+    stage = SimpleNamespace(tensor_dim=tensor_dim, split_sizes=split_sizes, rank_shapes=rank_shapes)
+    optimizer._param_shard_metadata = {param: SimpleNamespace(stage_metas=(stage,)) for param in params}
+
+    def shard(param: torch.nn.Parameter, destination: int) -> torch.Tensor:
+        """Return the exact update slice owned by a destination rank."""
+        return full_updates[param].narrow(
+            tensor_dim, sum(split_sizes[:destination]), split_sizes[destination],
+        ).contiguous()
+
+    owned = [param for param in params if coords[param] == (rank,)]
+    expected_packed = torch.cat([shard(param, dest).flatten() for dest in range(3) for param in owned]) \
+        if owned else torch.empty(0, dtype=torch.bfloat16)
+    source_params = [[param for param in params if coords[param] == (source,)] for source in range(3)]
+
+    def exchange(received: torch.Tensor, packed: torch.Tensor, output_split_sizes: list,
+                 input_split_sizes: list, group: Any, async_op: bool) -> MagicMock:
+        """Populate receive shards only after the asynchronous work is waited on."""
+        assert group is sentinel_group and async_op, "expected async exchange on the assignment group"
+        torch.testing.assert_close(packed, expected_packed, rtol=0, atol=0)
+        assert input_split_sizes == [sum(shard(param, dest).numel() for param in owned) for dest in range(3)]
+        assert output_split_sizes == [sum(shard(param, rank).numel() for param in entries)
+                                     for entries in source_params]
+        work = MagicMock()
+        # Delay writes until wait(): reading an unwaited output must fail parity.
+        received.fill_(float("nan"))
+        work.wait.side_effect = lambda: received.copy_(torch.cat([
+            shard(param, rank).flatten() for entries in source_params for param in entries
+        ]))
+        return work
+
+    sentinel_group = object()
+    with patch("hyper_parallel.core.optimizer.muon.dist.all_to_all_single", side_effect=exchange) as alltoall, \
+            patch("hyper_parallel.core.optimizer.muon.dist.broadcast") as broadcast:
+        actual = optimizer._alltoall_update_stage(
+            params, {param: full_updates[param] for param in owned}, coords, 0, rank, 3, sentinel_group,
+        )
+    alltoall.assert_called_once()
+    broadcast.assert_not_called()
+    for param in params:
+        torch.testing.assert_close(actual[param], shard(param, rank), rtol=0, atol=0)

@@ -23,6 +23,7 @@ computed in the same worker.
 """
 # pylint: disable=W0611,C0413,C0412,W0613,W0612
 import os
+from typing import Callable
 
 import numpy as np
 import torch
@@ -30,10 +31,11 @@ import torch_npu
 import torch.distributed as dist
 from torch import nn
 
-from hyper_parallel import DTensor, SkipDTensorDispatch, init_device_mesh, distribute_tensor
+from hyper_parallel import DTensor, Replicate, Shard, SkipDTensorDispatch, init_device_mesh, distribute_tensor
 from hyper_parallel.core.fully_shard.api import fully_shard
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.core.optimizer import get_hyper_optimizer
+from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 # pylint: disable=protected-access
 from hyper_parallel.core.optimizer.muon import (
     Muon,
@@ -132,6 +134,120 @@ def _build_model():
     """Build the model with a fixed seed so every rank holds identical logical weights."""
     torch.manual_seed(_INIT_SEED)
     return MuonE2EModel().npu()
+
+
+def test_muon_allgather_overlap_4p() -> None:
+    """Feature: Muon communication/NS overlap across four NPU ranks.
+
+    Description: Compare serial and pipelined updates for uneven/empty shards,
+        multiple communication domains, local matrices and HSDP replica ownership.
+    Expectation: Parameters, momentum and owner callbacks match every step.
+    """
+    init_dist()
+    scenarios = (
+        ((4,), [Shard(0)]),
+        ((4,), [Shard(1)]),
+        ((2, 2), [Shard(0), Shard(1)]),
+        ((2, 2), [Shard(0), Shard(0)]),
+        ((2, 2), [Replicate(), Shard(0)]),
+    )
+    for mesh_shape, placements in scenarios:
+        print({"rank": dist.get_rank(), "mesh": mesh_shape, "placements": placements}, flush=True)
+        mesh = init_device_mesh("npu", mesh_shape)
+        expert_mesh = init_device_mesh("npu", (2, 2), mesh_dim_names=("expert_replica", "expert_shard"))
+        torch.manual_seed(29)
+        shapes = [(9, 7)] * 7 + [(1, 7), (3, 5), (3, 5, 7), (9, 6, 5), (6, 5), (6, 5), (7, 5), (5, 3)]
+        expert_placements = [Replicate()] * (len(mesh_shape) - 1) + [Shard(0)]
+        layouts = [placements] * (len(shapes) - 5) + [
+            expert_placements, [Replicate()] * len(mesh_shape), None,
+            [Replicate(), Shard(0)], [Replicate(), Shard(0)],
+        ]
+        meshes = [mesh] * (len(shapes) - 2) + [expert_mesh, expert_mesh]
+        initial = [torch.randn(shape, device="npu") * 0.02 for shape in shapes]
+        models = [
+            nn.ParameterList([
+                nn.Parameter(
+                    distribute_tensor(value.clone(), param_mesh, layout) if layout is not None else value.clone()
+                )
+                for value, param_mesh, layout in zip(initial, meshes, layouts)
+            ])
+            for _ in range(2)
+        ]
+        callback_calls = [{}, {}]
+
+        def make_callback(
+                calls: dict[str, int],
+        ) -> Callable[[nn.Parameter, torch.Tensor, MuonPostUpdateContext], None]:
+            """Record owner callbacks before replica synchronization.
+
+            Args:
+                calls: Mutable per-parameter callback counts.
+
+            Returns:
+                Callback that records invocation and updates the local parameter.
+            """
+            def callback(param: nn.Parameter, local_tensor: torch.Tensor, context: MuonPostUpdateContext) -> None:
+                """Count this owner invocation and modify its local parameter shard.
+
+                Args:
+                    param: Parameter whose owner invokes the callback.
+                    local_tensor: Local parameter storage to update.
+                    context: Parameter identity and optimizer step information.
+                """
+                del param
+                calls[context.param_fqn] = calls.get(context.param_fqn, 0) + 1
+                local_tensor.add_(1e-5)
+            return callback
+
+        optimizers = [
+            get_hyper_optimizer(
+                model, list(model.parameters()), [],
+                muon_kwargs={
+                    "allgather_overlap": enabled, "post_update_fn": make_callback(calls),
+                    "weight_decay": 0.1, "lr": 0.01,
+                },
+            )
+            for model, enabled, calls in zip(models, (False, True), callback_calls)
+        ]
+        for optimizer in optimizers:
+            # Force several assignments so a single-round assignment cannot
+            # accidentally stand in for the cross-assignment pipeline.
+            native_optimizer = optimizer.optimizer
+            native_optimizer._build_hsdp_batch(max_batch_numel=2 * 9 * 7)
+            native_optimizer._build_param_broadcast_info()
+            native_optimizer._classify_parameters_for_step()
+        for step in range(4):
+            print({"rank": dist.get_rank(), "step": step}, flush=True)
+            gradients = [torch.randn_like(value) * 0.05 for value in initial]
+            for model, optimizer in zip(models, optimizers):
+                for param, gradient, param_mesh, layout in zip(model, gradients, meshes, layouts):
+                    param.grad = (
+                        distribute_tensor(gradient.clone(), param_mesh, layout)
+                        if layout is not None else gradient.clone()
+                    )
+                _optimizer_step(optimizer)
+            torch.npu.synchronize()
+            for left, right in zip(models[0], models[1]):
+                # Comparing every rank's local shard also covers empty shards
+                # without invoking a second redistribution implementation.
+                torch.testing.assert_close(
+                    to_local_if_dtensor(left), to_local_if_dtensor(right), rtol=1e-2, atol=1e-3,
+                )
+                states = [optimizer.optimizer.state[param] for optimizer, param in zip(optimizers, (left, right))]
+                assert states[0].keys() == states[1].keys(), (
+                    f"expected={states[0].keys()}, got={states[1].keys()} at step={step}"
+                )
+                if "momentum_buffer" in states[0]:
+                    torch.testing.assert_close(
+                        to_local_if_dtensor(states[0]["momentum_buffer"]),
+                        to_local_if_dtensor(states[1]["momentum_buffer"]), rtol=0, atol=0,
+                    )
+            assert callback_calls[0] == callback_calls[1], (
+                f"expected={callback_calls[0]}, got={callback_calls[1]} at step={step}"
+            )
+        assert optimizers[1].optimizer._allgather_comm_streams, (
+            f"expected an active overlap stream for mesh={mesh_shape}, got no streams"
+        )
 
 
 def _split_params(model):

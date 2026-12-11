@@ -63,7 +63,7 @@ def _get_visual_fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
 
 
 def get_fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
-    """Return visual units and homogeneous-mesh Engram child units.
+    """Return visual, Engram, and optional text endpoint child units.
 
     Args:
         model: Model being built or inspected.
@@ -79,7 +79,15 @@ def get_fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
         or (module_fqn.endswith(".engram.embed")
             and not isinstance(module_by_fqn[module_fqn], HostEngramTable))
     )
-    return _get_visual_fsdp_wrap_modules(model) + engram_units
+    text_units = ()
+    if getattr(getattr(model, "config", None), "v41_fsdp_wrap_embeddings_and_head", False):
+        # Chunk loss reads the head weight directly and must keep its existing
+        # ownership until it can enter a dedicated FSDP execution boundary.
+        text_units = tuple(
+            module_fqn for module_fqn in ("model.embed_tokens", "lm_head")
+            if module_by_fqn.get(module_fqn) is not None
+        )
+    return _get_visual_fsdp_wrap_modules(model) + engram_units + text_units
 
 
 def get_fsdp_excluded_subtrees(model: Any) -> tuple[str, ...]:
@@ -107,6 +115,8 @@ def get_fsdp_execution_order(
     execution_order = [
         module_fqn for module_fqn in visual_fqns if module_fqn in selected_fqns
     ]
+    if "model.embed_tokens" in selected_fqns:
+        execution_order.append("model.embed_tokens")
     layer_fqns = tuple(
         module_fqn
         for module_fqn in module_fqns
@@ -120,8 +130,11 @@ def get_fsdp_execution_order(
             if child_fqn in selected_fqns:
                 execution_order.append(child_fqn)
     execution_order.extend(
-        module_fqn for module_fqn in module_fqns if module_fqn not in execution_order
+        module_fqn for module_fqn in module_fqns
+        if module_fqn not in execution_order and module_fqn != "lm_head"
     )
+    if "lm_head" in selected_fqns:
+        execution_order.append("lm_head")
     return tuple(execution_order)
 
 

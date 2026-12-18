@@ -79,14 +79,17 @@ def get_fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
         or (module_fqn.endswith(".engram.embed")
             and not isinstance(module_by_fqn[module_fqn], HostEngramTable))
     )
-    text_units = ()
-    if getattr(getattr(model, "config", None), "v41_fsdp_wrap_embeddings_and_head", False):
-        # Chunk loss reads the head weight directly and must keep its existing
-        # ownership until it can enter a dedicated FSDP execution boundary.
-        text_units = tuple(
-            module_fqn for module_fqn in ("model.embed_tokens", "lm_head")
-            if module_by_fqn.get(module_fqn) is not None
+    config = getattr(model, "config", None)
+    wrap_both = getattr(config, "v41_fsdp_wrap_embeddings_and_head", False)
+    # Chunk loss reads the head weight directly, so its ownership must be
+    # configurable independently of the embedding execution boundary.
+    text_units = tuple(
+        module_fqn for module_fqn, enabled in (
+            ("model.embed_tokens", getattr(config, "v41_fsdp_wrap_embeddings", wrap_both)),
+            ("lm_head", getattr(config, "v41_fsdp_wrap_lm_head", wrap_both)),
         )
+        if enabled and module_by_fqn.get(module_fqn) is not None
+    )
     drafter_units = tuple(
         fqn for fqn in module_by_fqn
         if fqn.startswith("dspark.stages.") and fqn.count(".") == 2

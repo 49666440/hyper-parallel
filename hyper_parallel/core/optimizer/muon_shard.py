@@ -420,13 +420,16 @@ def _pack_and_allgather(
     )[:total_padded_numel]
 
     destinations = []
+    sources = []
     for gi, meta in zip(gather_inputs, param_meta):
         end = meta.offset + meta.actual_numel
-        destinations.append(pack_buffer[meta.offset:end])
+        # Some NPU foreach kernels cannot copy mixed empty and nonempty shards.
+        if meta.actual_numel > 0:
+            destinations.append(pack_buffer[meta.offset:end])
+            sources.append(gi.view(-1))
         if meta.actual_numel < meta.padded_numel:
             pack_buffer[end:meta.offset + meta.padded_numel].zero_()
-    sources = [gi.view(-1) for gi in gather_inputs]
-    if comm_device == device:
+    if comm_device == device and sources:
         # Keep one batched copy to avoid launching a copy per parameter.
         # pylint: disable-next=protected-access
         torch._foreach_copy_(destinations, sources)

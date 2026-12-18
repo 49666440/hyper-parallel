@@ -22,7 +22,9 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
+from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.core.activation_memory import CheckpointExcludeWrapper
+from hyper_parallel.core.dtensor.placement_types import RaggedShard
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models._transformers import model_builder
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
@@ -57,10 +59,13 @@ class ModelBuilderInitializationTest(unittest.TestCase):
     """Materialization reset hooks should run on the real module once."""
 
     def test_partition_factory_follows_configuration(self) -> None:
-        """The enabled switch alone controls injection, regardless of replacement arguments."""
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
-                model = nn.Linear(4, 4)
+        """Explicit child recipes align shards even without the legacy precision policy."""
+        for enabled, declared in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, declared=declared):
+                model = nn.Sequential(nn.Linear(128, 1280))
+                if declared:
+                    quantizer = MXFP8Quantizer()
+                    model[0].quantized_parameter_specs = lambda: (("weight", quantizer, "row"),)
                 setup = SimpleNamespace(
                     module_replacement_requests=(SimpleNamespace(kwargs={"weight_format": "mxfp8"}),),
                     module_replacements=(SimpleNamespace(static_arguments={"low_precision_dtype_scheme": "mx"}),),
@@ -68,15 +73,21 @@ class ModelBuilderInitializationTest(unittest.TestCase):
                 model._hp_module_build_context = build_module_context(
                     setup, low_precision_config=SimpleNamespace(enabled=enabled),
                 )
-                with patch.object(model, "modules", side_effect=AssertionError("Must use configuration")), patch(
+                with patch(
                     "hyper_parallel.models._transformers.model_builder._apply_fsdp2", return_value=model,
                 ) as apply_fsdp:
                     model_builder._apply_fsdp2_with_external(model, object(), None, None)
                 kwargs = apply_fsdp.call_args.kwargs
-                if enabled:
+                if enabled or declared:
                     self.assertIs(kwargs["placement_factory"], build_quantized_shard_placement)
                 else:
                     self.assertIsNone(kwargs["placement_factory"])
+                if declared:
+                    placement = kwargs["placement_factory"](model, 64)(model[0].weight)
+                    self.assertEqual(placement, RaggedShard((1280, 128), 64, block_size=64))
+                    self.assertEqual(placement.local_shape(0), (64, 128))
+                    self.assertEqual(placement.local_shape(20), (0, 128))
+                    self.assertIsNone(kwargs["placement_factory"](model, 64)(model[0].bias))
 
     def test_activation_wrapper_does_not_repeat_deferred_reset(self) -> None:
         """The deferred reset runs once even behind an activation wrapper."""

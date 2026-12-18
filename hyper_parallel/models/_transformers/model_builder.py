@@ -738,7 +738,10 @@ def _apply_fsdp2_with_external(
     ignored_params = set(external.parameters.values()) if external is not None else None
     placement_factory = None
     low_precision = getattr(model, "_hp_module_build_context", {}).get("low_precision")
-    if fsdp2_manager is not None and getattr(low_precision, "enabled", False):
+    # Explicit module recipes also need aligned shards when the legacy policy is disabled.
+    if fsdp2_manager is not None and (
+            getattr(low_precision, "enabled", False)
+            or any(callable(getattr(module, "quantized_parameter_specs", None)) for module in model.modules())):
         placement_factory = build_quantized_shard_placement
     # Step 10: both dual modes use FSDP2. In validate mode the parameters stay
     # as DTensors, and FSDP derives their source layouts directly.

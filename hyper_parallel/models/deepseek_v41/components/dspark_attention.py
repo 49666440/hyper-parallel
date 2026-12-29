@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
 from torch import nn
+
+from hyper_parallel.components.modules.linear import Linear
 
 
 def _rotate_half(tensor: torch.Tensor) -> torch.Tensor:
@@ -44,7 +47,7 @@ class DSparkDraftAttention(nn.Module):
     softmax normalization, matching V4.1 scalar-sink attention.
     """
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, module_fqn: str = "", context: Mapping[str, Any] | None = None) -> None:
         """Create the checkpoint-shaped projection set."""
         super().__init__()
         self.hidden_size = int(config.hidden_size)
@@ -58,14 +61,29 @@ class DSparkDraftAttention(nn.Module):
         if self.num_heads % self.o_groups:
             raise ValueError("num_attention_heads must divide into o_groups")
         self.scaling = self.head_dim ** -0.5
-        self.wq_a = nn.Linear(self.hidden_size, self.q_lora_rank, bias=False)
+        self.wq_a = Linear.from_shape(
+            self.hidden_size, self.q_lora_rank, bias=False,
+            module_fqn=f"{module_fqn}.wq_a" if module_fqn else "wq_a", context=context,
+        )
         self.q_norm = nn.RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-        self.wq_b = nn.Linear(self.q_lora_rank, self.num_heads * self.head_dim, bias=False)
-        self.wkv = nn.Linear(self.hidden_size, self.head_dim, bias=False)
+        self.wq_b = Linear.from_shape(
+            self.q_lora_rank, self.num_heads * self.head_dim, bias=False,
+            module_fqn=f"{module_fqn}.wq_b" if module_fqn else "wq_b", context=context,
+        )
+        self.wkv = Linear.from_shape(
+            self.hidden_size, self.head_dim, bias=False,
+            module_fqn=f"{module_fqn}.wkv" if module_fqn else "wkv", context=context,
+        )
         self.kv_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         heads_per_group = self.num_heads // self.o_groups
-        self.wo_a = nn.Linear(heads_per_group * self.head_dim, self.o_lora_rank * self.o_groups, bias=False)
-        self.wo_b = nn.Linear(self.o_lora_rank * self.o_groups, self.hidden_size, bias=False)
+        self.wo_a = Linear.from_shape(
+            heads_per_group * self.head_dim, self.o_lora_rank * self.o_groups, bias=False, num_groups=self.o_groups,
+            module_fqn=f"{module_fqn}.wo_a" if module_fqn else "wo_a", context=context,
+        )
+        self.wo_b = Linear.from_shape(
+            self.o_lora_rank * self.o_groups, self.hidden_size, bias=False,
+            module_fqn=f"{module_fqn}.wo_b" if module_fqn else "wo_b", context=context,
+        )
         self.attn_sink = nn.Parameter(torch.zeros(self.num_heads))
 
     def forward(
@@ -117,6 +135,5 @@ class DSparkDraftAttention(nn.Module):
         weights = joined.float().softmax(dim=-1).to(query.dtype)[..., :-1]
         context = torch.einsum("bshjw,bswd->bsjhd", weights, gathered_value.to(query.dtype))
         grouped = context.reshape(batch, seq, block, self.o_groups, -1)
-        wo_a = self.wo_a.weight.view(self.o_groups, self.o_lora_rank, -1)
-        reduced = torch.einsum("bsjgd,grd->bsjgr", grouped, wo_a.to(context.dtype))
+        reduced = self.wo_a(grouped)
         return self.wo_b(reduced.flatten(3))

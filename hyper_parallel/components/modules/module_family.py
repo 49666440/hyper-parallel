@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from importlib import import_module
@@ -34,7 +36,8 @@ __all__ = [
     "FamilyBuildInfo", "FamilyBoundary", "register_module_family", "get_module_family",
     "get_family_selector_specs", "resolve_module_family_target", "resolve_family", "build_family",
     "get_family_build_info", "collect_family_modules", "validate_family_context",
-    "FamilyShardingContext", "normalize_family_selectors",
+    "FamilyShardingContext", "normalize_family_selectors", "get_family_construction_context",
+    "family_construction_context",
 ]
 
 
@@ -74,12 +77,38 @@ class ModuleFamily:
     topology_axes: tuple[str, ...] = ()
     # Model semantics may derive selectors without exposing extra factory arguments.
     derive_selectors: Callable | None = None
+    # A rebuilt parent may supply a scheduled wrapper around the selected computation.
+    parent_managed_wrapper: bool = False
 
 
 # Keep the baseline in the value so its identity cannot be reused while registered.
 _FAMILIES: dict[int, ModuleFamily] = {}
+_CONSTRUCTION_CONTEXT: ContextVar[tuple[str, Mapping[str, Any]]] = ContextVar(
+    "family_construction_context", default=("", MappingProxyType({})),
+)
 _SELECTOR_TYPES = (bool, int, float, str)
 _RESERVED_SELECTORS = frozenset({"_target_", "target_path", "module", "module_fqn", "context", "mesh"})
+
+
+def get_family_construction_context() -> tuple[str, Mapping[str, Any]]:
+    """Return the current family's FQN and context for nested projection construction."""
+    return _CONSTRUCTION_CONTEXT.get()
+
+
+@contextmanager
+def family_construction_context(module_fqn: str, context: Mapping[str, Any] | None) -> Iterator[None]:
+    """Supply nested family constructors with a parent path without adding a sharding boundary.
+
+    Args:
+        module_fqn: Full path of the parent being constructed.
+        context: Model build options, or None to inherit the enclosing options.
+    """
+    options = get_family_construction_context()[1] if context is None else context
+    token = _CONSTRUCTION_CONTEXT.set((module_fqn, options))
+    try:
+        yield
+    finally:
+        _CONSTRUCTION_CONTEXT.reset(token)
 
 
 def _validate_selector_value(family: ModuleFamily, name: str, value: Any) -> None:
@@ -328,6 +357,9 @@ def resolve_module_family_target(target: Callable, arguments: Mapping) -> tuple[
 def _validate_deferred_arguments(family: ModuleFamily, args: Mapping[str, Any]) -> None:
     """Validate a new-family request without choosing a topology-dependent member."""
     allowed = set(inspect.signature(family.baseline).parameters) - {"module", "module_fqn", "context", "mesh"}
+    # A class baseline declares allocation arguments. The family consumes its public selectors separately.
+    if inspect.isclass(family.baseline) and family.derive_selectors is None:
+        allowed.update(family.selector_specs)
     unknown = set(args) - allowed
     if unknown:
         raise TypeError(f"ModuleFamily {family.name}: unknown replacement arguments: {sorted(unknown)}")
@@ -358,11 +390,18 @@ class FamilyRequest:
 
     target: Callable
     kwargs: Mapping[str, Any]
+    # Internal type supplied by a classmethod, separate from user-configurable kwargs.
+    member_cls: type | None = None
 
     def __post_init__(self) -> None:
         family = get_module_family(self.target)
         if family is None or family.default_variant is None:
             raise ValueError("FamilyRequest requires a family with a concrete default_variant")
+        if self.member_cls is not None and not (
+            inspect.isclass(self.target) and inspect.isclass(self.member_cls)
+            and issubclass(self.member_cls, self.target)
+        ):
+            raise TypeError("member_cls must be a subclass of the family baseline")
         _validate_deferred_arguments(family, self.kwargs)
         object.__setattr__(self, "kwargs", MappingProxyType(deepcopy(dict(self.kwargs))))
 
@@ -594,7 +633,11 @@ def _build_family_member(
     if member.family.validate is not None:
         member.family.validate(config=config, module=module, context=context, member=member)
     config = deepcopy(config)
-    result = member.constructor(**_constructor_arguments(member, config, module, module_fqn, context))
+    with family_construction_context(module_fqn, context):
+        arguments = _constructor_arguments(member, config, module, module_fqn, context)
+        if request.member_cls is not None:
+            arguments["member_cls"] = request.member_cls
+        result = member.constructor(**arguments)
     if not isinstance(result, torch_nn.Module):
         raise TypeError("a family constructor must return nn.Module")
     requires_reset = _validate_initialization_contract(result)
@@ -642,7 +685,7 @@ def build_family(
         if config is not None:
             raise ValueError("config was supplied twice")
         config = arguments.pop("config")
-        request = FamilyRequest(request.target, arguments)
+        request = FamilyRequest(request.target, arguments, member_cls=request.member_cls)
     config_based = "config" in inspect.signature(request.target).parameters
     if (config is not None and module is not None) or (config is None and module is None and config_based):
         raise ValueError("provide exactly one of config or module")
@@ -715,7 +758,10 @@ def validate_family_context(model: nn.Module, context: Mapping[str, Any]) -> Non
         if boundary.info.layout is not None and boundary.info.layout.applied:
             _context_from_mesh(boundary.info.layout.mesh, context)
         member = boundary.info.resolved
-        dependencies = member.family.topology_axes or ("cp", "ep")
+        dependencies = member.family.topology_axes
+        # Parent-managed projections inherit placement and only depend on explicitly declared axes.
+        if not dependencies and not member.family.parent_managed_wrapper:
+            dependencies = ("cp", "ep")
         parallel_axis = member.family.parallel_axis
         if parallel_axis is not None and parallel_axis not in dependencies:
             dependencies = (*dependencies, parallel_axis)

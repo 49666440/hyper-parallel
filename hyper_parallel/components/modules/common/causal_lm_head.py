@@ -18,15 +18,57 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from torch import nn
-from torch.nn import functional as F
+from torch import distributed as dist, nn
 
 from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMOutput, chunked_cross_entropy
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
+from hyper_parallel.components.quantization.tensor import QuantizedTensor
+from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.fully_shard.extension import FSDPGatherContext, fsdp_post_all_gather, fsdp_pre_all_gather
 from hyper_parallel.models.replacement import module_replacement
 
 
-class CausalLMHeadModule(nn.Linear):
+@torch.no_grad()
+def frozen_projection_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Materialize one detached vocabulary weight for all draft chunks and their recomputation.
+
+    Args:
+        weight: The head parameter after the backbone projection.
+    """
+    local = weight.to_local() if isinstance(weight, DTensor) else weight
+    if not isinstance(local, QuantizedTensor):
+        return (weight.full_tensor() if hasattr(weight, "full_tensor") else weight).detach()
+
+    shard = local.weight_quantization_context
+    if shard is None:
+        # A gathered parameter can be released by the head before draft backward.
+        return local.detach().clone()
+
+    # The draft does not run the head's FSDP hooks. Keep both forward and dgrad payloads
+    # in a separate snapshot instead of borrowing the head's reshardable buffers.
+    context = FSDPGatherContext(
+        shape=shard.shape, padded_shard_shape=shard.padded_shard_shape,
+        reshard_after_forward=False, world_size=shard.world_size,
+    )
+    packed, metadata = fsdp_pre_all_gather(local, context)
+    if shard.world_size > 1:
+        gathered = packed.new_empty(shard.world_size * packed.numel())
+        dist.all_gather_into_tensor(gathered, packed, group=shard.process_group)
+    else:
+        gathered = packed
+    return fsdp_post_all_gather(local, gathered, metadata).detach()
+
+
+def _validate_head_config(config: Any) -> None:
+    """Check dimensions before allocating the vocabulary matrix."""
+    for name in ("hidden_size", "vocab_size"):
+        value = getattr(config, name, None)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+
+
+class CausalLMHeadModule(Linear):
     """Own the vocabulary weight while supporting logits and memory-bounded CE.
 
     Inheriting Linear retains HF initialization and embedding tying semantics.
@@ -34,28 +76,19 @@ class CausalLMHeadModule(nn.Linear):
     """
 
     supports_chunked_cross_entropy = True
+    chunked_loss_error = "Chunk Loss does not support low-precision lm_head. Exclude lm_head from low_precision.linear"
 
-    def __init__(
-        self, *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None
-    ) -> None:
-        """Construct a bias-free head or adopt an existing compatible projection."""
-        del module_fqn, context
-        if (config is None) == (module is None):
-            raise ValueError("provide exactly one of config or module")
-        if module is None:
-            for name in ("hidden_size", "vocab_size"):
-                value = getattr(config, name, None)
-                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                    raise ValueError(f"{name} must be a positive integer")
-            super().__init__(config.hidden_size, config.vocab_size, bias=False)
-        else:
-            if not isinstance(module, nn.Linear) or module.bias is not None:
-                raise ValueError("CausalLMHead requires a bias-free Linear source")
-            nn.Module.__init__(self)
-            self.in_features, self.out_features = module.in_features, module.out_features
-            self.register_parameter("weight", module.weight)
-            self.register_parameter("bias", None)
-            self.training = module.training
+    def __init__(self, *, config: Any = None, module: nn.Linear | None = None, **kwargs: Any) -> None:
+        """Accept the original config constructor as well as Linear Family dimensions."""
+        if config is not None:
+            if module is not None:
+                raise ValueError("provide exactly one of config or module")
+            _validate_head_config(config)
+            kwargs.update(in_features=config.hidden_size, out_features=config.vocab_size, bias=False)
+        if module is not None and (not isinstance(module, nn.Linear) or module.bias is not None):
+            raise ValueError("CausalLMHead requires a bias-free Linear source")
+        super().__init__(module=module, **kwargs)
+        self.supports_chunked_cross_entropy = self.strategy is None
 
     def make_transforms(self) -> list:
         """Projection names and shapes are unchanged."""
@@ -78,13 +111,30 @@ class CausalLMHeadModule(nn.Linear):
         if targets is None:
             if loss_mask is not None:
                 raise ValueError("loss_mask requires aligned targets")
-            return F.linear(input, self.weight)  # pylint: disable=not-callable
+            return super().forward(input)
+        if self.strategy is not None:
+            raise ValueError(self.chunked_loss_error)
         if loss_mask is not None:
             if loss_mask.shape != targets.shape:
                 raise ValueError("loss_mask and targets must have identical shapes")
             targets = targets.masked_fill(~loss_mask.bool(), ignore_index)
         loss = chunked_cross_entropy(input, targets, self.weight, chunk_size=chunk_size, ignore_index=ignore_index)
         return ChunkedCausalLMOutput(loss_sum=loss, valid_token_count=(targets != ignore_index).sum())
+
+
+def _build_causal_lm_head(
+    *, config: Any = None, module: nn.Module | None = None,
+) -> CausalLMHeadModule:
+    """Keep the outer head family as layout owner while Linear selects the computation."""
+    if module is not None:
+        if not isinstance(module, nn.Linear) or module.bias is not None:
+            raise ValueError("CausalLMHead requires a bias-free Linear source")
+        return CausalLMHeadModule.from_linear(module)
+    _validate_head_config(config)
+    head = CausalLMHeadModule.from_shape(config.hidden_size, config.vocab_size, bias=False)
+    if getattr(config, "tie_word_embeddings", False) and head.strategy is not None:
+        raise ValueError("Low-precision lm_head does not support tied input embeddings")
+    return head
 
 
 @module_replacement
@@ -104,7 +154,7 @@ register_module_family(
     ModuleFamily(
         name="causal_lm_head",
         baseline=CausalLMHead,
-        variants={"local": "hyper_parallel.components.modules.common.causal_lm_head.CausalLMHeadModule"},
+        variants={"local": "hyper_parallel.components.modules.common.causal_lm_head._build_causal_lm_head"},
         default_variant="local",
     )
 )

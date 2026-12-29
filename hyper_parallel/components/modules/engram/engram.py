@@ -24,6 +24,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
@@ -90,30 +91,14 @@ class _LocalRowEmbedding(nn.Embedding):
         return F.embedding(input, weight)
 
 
-class _ReplicatedProjection(nn.Linear):
+class _ReplicatedProjection(Linear):
     """Consume local lookup results while retaining the projection's FSDP hooks."""
-
-    @classmethod
-    def adopt(cls, source: nn.Module) -> nn.Module:
-        """Preserve existing projection parameters without allocating a second weight."""
-        # Preserve custom Linear subclasses with their own forward implementations.
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(source) is not nn.Linear:
-            return source
-        result = cls(
-            source.in_features, source.out_features, bias=source.bias is not None,
-            dtype=source.weight.dtype, device="meta",
-        )
-        result.weight = source.weight
-        result.bias = source.bias
-        result.train(source.training)
-        return result
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
         """Use the restored replicated parameter after the child pre-forward hook."""
         weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
         bias = self.bias.to_local() if isinstance(self.bias, DTensor) else self.bias
-        return F.linear(input, weight, bias)  # pylint: disable=not-callable
+        return self.project(input, weight, bias)
 
 
 class EngramModule(nn.Module):
@@ -143,7 +128,10 @@ class EngramModule(nn.Module):
             raise TypeError(f"Engram source is missing required attributes: {missing}")
         self.hash_mapping = module.hash_mapping
         self.embed = _LocalRowEmbedding.adopt(module.embed) if isinstance(module.embed, nn.Embedding) else module.embed
-        self.wkv = _ReplicatedProjection.adopt(module.wkv)
+        # Preserve a custom source projection's forward.
+        self.wkv = module.wkv
+        if type(module.wkv) is nn.Linear:  # pylint: disable=unidiomatic-typecheck
+            self.wkv = _ReplicatedProjection.from_linear(module.wkv, name="wkv")
         self.q_weight = module.q_weight
         self.k_weight = module.k_weight
         self.layer_id = int(module.layer_id)
@@ -229,8 +217,8 @@ class EngramModule(nn.Module):
         self.padded_num_embeddings = rows
         columns = (self.hash_mapping.max_ngram_size - 1) * self.hash_mapping.num_heads
         self.embed = self._create_embedding(self.padded_num_embeddings, config.embedding_dim)
-        self.wkv = _ReplicatedProjection(
-            columns * config.embedding_dim, (config.hc_mult + 1) * config.hidden_size, bias=False,
+        self.wkv = _ReplicatedProjection.from_shape(
+            columns * config.embedding_dim, (config.hc_mult + 1) * config.hidden_size, bias=False, name="wkv",
         )
         self.q_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))

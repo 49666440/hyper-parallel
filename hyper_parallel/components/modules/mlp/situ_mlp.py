@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.functional.activation_situ import situ
+from hyper_parallel.components.modules.linear import Linear
 
 
 class SiTUActivation(nn.Module):
@@ -84,7 +85,9 @@ class SiTUMLPModule(nn.Module):
                     if name == self.projection_names[2]
                     else (self.hidden_size, self.intermediate_size)
                 )
-                self.add_module(name, nn.Linear(source, destination, bias=getattr(config, "mlp_bias", False)))
+                self.add_module(name, Linear.from_shape(
+                    source, destination, bias=getattr(config, "mlp_bias", False), name=name,
+                ))
             self.act_fn = SiTUActivation(beta, linear_beta)
 
     def _adopt_source(self, module: nn.Module, beta: float, linear_beta: float | None) -> None:

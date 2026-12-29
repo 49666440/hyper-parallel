@@ -20,6 +20,7 @@ from typing import Any
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.models.replacement import module_replacement
 
@@ -47,8 +48,12 @@ class SpatialMergeProjectorModule(nn.Module):
             if not isinstance(config.bias, bool):
                 raise TypeError("bias must be bool")
             self._validate_ratio()
-            self.w1 = nn.Linear(config.input_size * self.downsample_ratio**2, config.hidden_size, bias=config.bias)
-            self.w2 = nn.Linear(config.hidden_size, config.output_size, bias=config.bias)
+            self.w1 = Linear.from_shape(
+                config.input_size * self.downsample_ratio**2, config.hidden_size, bias=config.bias, name="w1",
+            )
+            self.w2 = Linear.from_shape(
+                config.hidden_size, config.output_size, bias=config.bias, name="w2",
+            )
         self._validate_ratio()
         if self.w1.in_features % self.downsample_ratio**2 or self.w1.out_features != self.w2.in_features:
             raise ValueError("spatial projector dimensions do not match the merge ratio and hidden projection")

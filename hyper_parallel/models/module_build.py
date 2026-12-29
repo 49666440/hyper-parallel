@@ -28,7 +28,7 @@ from torch import nn
 
 from hyper_parallel.components.modules.module_family import (
     FamilyBoundary, FamilyBuildInfo, _build_family_member, _context_from_mesh, collect_family_modules, resolve_family,
-    validate_family_context,
+    get_family_build_info, validate_family_context,
 )
 from hyper_parallel.components.quantization.config import _uses_low_precision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
@@ -211,6 +211,30 @@ def _prepare_family_member(
     return candidate, replace(info, resolved=member)
 
 
+def _scheduled_projection(boundary: FamilyBoundary, rebuilt: dict[str, nn.Module]) -> nn.Module:
+    """Keep the wrapper selected by a rebuilt attention while preserving all projection aliases."""
+    selected = None
+    for path in boundary.fqns:
+        parent = path
+        while parent:
+            parent = parent.rpartition(".")[0]
+            if parent not in rebuilt:
+                continue
+            projection = rebuilt[parent].get_submodule(path[len(parent):].lstrip("."))
+            if selected is not None and type(selected) is not type(projection):
+                raise ValueError(f"Shared projection has conflicting schedules at {boundary.fqns}")
+            if type(projection) is type(boundary.module):
+                selected = boundary.module
+            else:
+                info = get_family_build_info(projection)
+                if (info is None or info.resolved.family is not boundary.info.resolved.family
+                        or info.resolved.variant != boundary.info.resolved.variant):
+                    raise ValueError(f"Rebuilt parent changed projection family or variant at {path!r}")
+                selected = projection
+            break
+    return boundary.module if selected is None else selected
+
+
 def _finalize_family_modules(model: nn.Module, context: Mapping[str, Any]) -> nn.Module:
     """Finalize family requests atomically before layout, keeping all module aliases."""
     boundaries = collect_family_modules(model)
@@ -218,10 +242,22 @@ def _finalize_family_modules(model: nn.Module, context: Mapping[str, Any]) -> nn
         return model
     contexts = context["module_contexts"]
     prepared = [(boundary, *_prepare_family_member(boundary, contexts[boundary.fqns[0]])) for boundary in boundaries]
+    rebuilt = {path: candidate for boundary, candidate, _ in prepared if candidate is not boundary.module
+               for path in boundary.fqns}
+    if rebuilt:
+        # Reinstalling an unchanged local Linear would discard the new parent's CP schedule.
+        prepared = [
+            (boundary, _scheduled_projection(boundary, rebuilt), info)
+            if candidate is boundary.module and info.resolved.family.parent_managed_wrapper
+            else (boundary, candidate, info)
+            for boundary, candidate, info in prepared
+        ]
     model = _install_module_candidates(
         model, ((boundary.fqns, boundary.module, candidate) for boundary, candidate, _ in prepared),
     )
-    for _, candidate, info in prepared:
+    for boundary, candidate, info in prepared:
+        if candidate is not boundary.module and info.resolved.family.parent_managed_wrapper:
+            info = replace(info, request=get_family_build_info(candidate).request)
         candidate._hp_family_build_info = info  # pylint: disable=protected-access
     return model
 
@@ -325,6 +361,14 @@ def model_weight_mapping(model: nn.Module) -> list:
     return []
 
 
+def _validate_constructed_linear_rules(model: nn.Module, rules: Any) -> None:
+    """Ensure each requested scheme actually constructed a supported projection."""
+    matched = {getattr(child, "_hp_linear_rule", None) for child in model.modules()}
+    missing = [rule.match for rule in rules if rule not in matched]
+    if missing:
+        raise ValueError(f"Low-precision Linear rules matched no supported constructed projection: {missing}")
+
+
 def _validate_low_precision_targets(
     model: nn.Module, plan: ModuleReplacementPlan, context: Mapping[str, Any],
 ) -> None:
@@ -333,6 +377,9 @@ def _validate_low_precision_targets(
     if low_precision is None or context.get("legacy_low_precision_targets"):
         return
     if context.get("module_replacement_requests") is None and context.get("module_replacements"):
+        return
+    if getattr(low_precision, "linear", ()):
+        _validate_constructed_linear_rules(model, low_precision.linear)
         return
     if hasattr(low_precision, "active_direct_formats") and low_precision.active_direct_formats():
         return

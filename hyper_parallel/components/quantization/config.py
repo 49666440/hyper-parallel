@@ -16,6 +16,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
+from fnmatch import fnmatchcase
 from typing import Literal, Optional, TypeAlias, Union, cast
 
 from hyper_parallel.components.modules.module_family import get_family_selector_specs
@@ -170,6 +171,35 @@ class LowPrecisionDtypeScheme:
 
 
 @dataclass(frozen=True)
+class LinearQuantizationRule(LowPrecisionDtypeScheme):
+    """Match a constructed Linear FQN using a case-sensitive glob pattern."""
+
+    match: str = ""
+
+    def __post_init__(self) -> None:
+        """Validate the target pattern and the supported Dense precision scheme."""
+        super().__post_init__()
+        if not isinstance(self.match, str) or not self.match.strip():
+            raise ValueError("low_precision.linear.match must be a non-empty glob pattern")
+        if self.is_fake_quantize or (self.weight_format, self.act_format) not in (
+                ("mxfp8", "mxfp8"), ("hif8", "hif8")):
+            raise ValueError("low_precision.linear supports native MXFP8 or HiF8 weight/activation pairs")
+
+
+def _normalize_linear_rules(rules: list) -> list[LinearQuantizationRule]:
+    """Normalize construction rules before a model allocates any weights."""
+    if not isinstance(rules, (list, tuple)):
+        raise ValueError("low_precision.linear must be a list of rules")
+    normalized = [LinearQuantizationRule(**dict(rule)) if isinstance(rule, Mapping) else rule for rule in rules]
+    if any(not isinstance(rule, LinearQuantizationRule) for rule in normalized):
+        raise ValueError("low_precision.linear entries must be LinearQuantizationRule objects or mappings")
+    patterns = [rule.match for rule in normalized]
+    if len(set(patterns)) != len(patterns):
+        raise ValueError("low_precision.linear contains duplicate match patterns")
+    return normalized
+
+
+@dataclass(frozen=True)
 class CSA2IndexerQKFormat:
     """OCP MXFP4 activation QDQ for CSA2 Indexer queries and keys."""
 
@@ -230,7 +260,7 @@ def _uses_low_precision(target: Callable, arguments: Mapping) -> bool:
     if getattr(target, "uses_quantization", False) is True:
         return True
     return any(
-        name in ("precision", "use_mxfp8", "weight_format", "act_format", "linear_format")
+        name in ("precision", "use_mxfp8", "weight_format", "act_format")
         and arguments.get(name, spec.default) != spec.default
         for name, spec in get_family_selector_specs(target).items()
     )
@@ -255,6 +285,7 @@ class LowPrecisionConfig:
     scaling: Literal["mx_block", "current"] = "mx_block"
     dtype_schemes: dict[str, CSA2DtypeScheme] = field(default_factory=dict)
     default_dtype_scheme: Optional[str] = None
+    linear: list[LinearQuantizationRule] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Validate catalog keys and the optional default dtype scheme."""
@@ -277,6 +308,7 @@ class LowPrecisionConfig:
                 "LowPrecisionConfig.dtype_schemes must be a mapping of "
                 "non-empty names to dtype schemes."
             )
+        self.linear = _normalize_linear_rules(self.linear)
         typed_schemes = {}
         for name, scheme in self.dtype_schemes.items():
             if not isinstance(name, str) or not name:
@@ -306,6 +338,23 @@ class LowPrecisionConfig:
                     f"{self.default_dtype_scheme!r} is not a W/A scheme in dtype_schemes."
                 )
 
+    def resolve_linear_scheme(self, module_fqn: str) -> Optional[LinearQuantizationRule]:
+        """Resolve exactly one enabled construction rule for a Linear path.
+
+        Args:
+            module_fqn: Full model path of the projection being constructed.
+
+        Returns:
+            The matching scheme, or None when disabled or unmatched.
+        """
+        if not self.enabled:
+            return None
+        matches = [rule for rule in self.linear if fnmatchcase(module_fqn, rule.match)]
+        if len(matches) > 1:
+            raise ValueError(f"Linear {module_fqn!r} matches conflicting low-precision rules: "
+                             f"{[rule.match for rule in matches]}")
+        return matches[0] if matches else None
+
     @property
     def indexer_qk(self) -> Optional[CSA2IndexerQKFormat]:
         """Return the configured Indexer activation format, if present."""
@@ -332,12 +381,11 @@ class LowPrecisionConfig:
     def supported_parallel_axes(self) -> frozenset[str]:
         """Return model-parallel axes implemented by the configured formats.
 
-        Direct activation/cache formats support TP and CP. Legacy W/A precision
-        and catalogs mixing W/A schemes with direct formats retain their
-        single-card restriction.
+        Direct activation/cache formats and Dense construction rules support TP
+        and CP. Legacy W/A catalogs retain their existing restrictions.
         """
         direct_formats = self.active_direct_formats()
-        if direct_formats and len(direct_formats) == len(self.dtype_schemes):
+        if (direct_formats or self.linear) and len(direct_formats) == len(self.dtype_schemes):
             return frozenset({"tp", "cp"})
         return frozenset()
 
@@ -403,6 +451,11 @@ class LowPrecisionConfig:
                 name: {scheme_field.name: getattr(scheme, scheme_field.name) for scheme_field in fields(scheme)}
                 for name, scheme in self.dtype_schemes.items()
             }
+        if self.linear:
+            result["linear"] = [
+                {rule_field.name: getattr(rule, rule_field.name) for rule_field in fields(rule)}
+                for rule in self.linear
+            ]
         if self.default_dtype_scheme is not None:
             result["default_dtype_scheme"] = self.default_dtype_scheme
         return result
@@ -412,6 +465,7 @@ __all__ = [
     "MXBlockSizeValue",
     "LowPrecisionConfig",
     "LowPrecisionDtypeScheme",
+    "LinearQuantizationRule",
     "CSA2IndexerQKFormat",
     "CSA2MainKVFormat",
     "CSA2SWAKVFormat",

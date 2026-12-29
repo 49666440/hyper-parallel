@@ -57,17 +57,19 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.co
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence as SharedPackedSequence,
 )
+from hyper_parallel.components.modules.common.causal_lm_head import frozen_projection_weight
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbeddingModule
 from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
 from hyper_parallel.components.modules.engram import Engram, EngramModule
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_state import HostEngramState
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.mhc import pipelined_mhc_post
 from hyper_parallel.components.modules.mhc.pipelined_mhc import ShiftedPipelinedMhcModule
 from hyper_parallel.components.modules.mlp import SwiGLUMLPModule, swiglu_activation
 from hyper_parallel.components.modules.module_family import (
-    ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
+    ModuleFamily, SelectorSpec, VariantRule, build_family, family_construction_context, register_module_family,
 )
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.components.modules.moe.moe_utils import router_sharding
@@ -230,7 +232,7 @@ register_module_family(ModuleFamily(
 
 def _build_experts(
         config: DeepseekV4Config, context: Mapping[str, Any] | None, options: DeepseekV41BuildOptions,
-        *, draft: bool = False,
+        *, module_fqn: str, draft: bool = False,
 ) -> tuple[nn.Module, nn.Module]:
     """Build the packed routed experts and separate shared projections used by both decoders."""
     # The drafter evaluates clamped SiLU in the input dtype. The backbone uses FP32.
@@ -246,6 +248,7 @@ def _build_experts(
         context=context, megakernel=options.use_mega_moe, dispatch_mode=options.expert_dispatch_mode,
     )
     shared = SharedExpert(
+        module_fqn=f"{module_fqn}.shared_experts" if module_fqn else "shared_experts",
         config=SimpleNamespace(
             hidden_size=config.hidden_size, intermediate_size=config.moe_intermediate_size,
             bias=config.mlp_bias, return_bias_tuple=False, num_layers=config.num_hidden_layers,
@@ -266,6 +269,7 @@ class DeepseekV41MoE(nn.Module):
 
     def __init__(
             self, config: Any, *, context: Mapping[str, Any] | None, options: DeepseekV41BuildOptions,
+            module_fqn: str = "",
     ) -> None:
         """Keep the two modality counters and the checkpoint's three shared projections."""
         super().__init__()
@@ -274,7 +278,7 @@ class DeepseekV41MoE(nn.Module):
         self.gate = deepseek_v41_gate(
             config=config, context=context, megakernel=options.use_mega_gate,
         )
-        self.experts, self.shared_experts = _build_experts(config, context, options)
+        self.experts, self.shared_experts = _build_experts(config, context, options, module_fqn=module_fqn)
 
     def forward(
             self,
@@ -388,6 +392,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         self.self_attn = CompressedSparseAttention2(
             config=config,
             layer_idx=layer_idx,
+            module_fqn=f"model.layers.{layer_idx}.self_attn",
             context=context,
             main_kv_comm=options.main_kv_comm,
             index_k_comm=options.index_k_comm,
@@ -395,7 +400,9 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             indexer_balance_block_size=options.indexer_balance_block_size,
             indexer_zigzag_min_length=options.indexer_zigzag_min_length,
         )
-        self.mlp = DeepseekV41MoE(config, context=context, options=options)
+        self.mlp = DeepseekV41MoE(
+            config, context=context, options=options, module_fqn=f"model.layers.{layer_idx}.mlp",
+        )
         self.input_layernorm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
         self.post_attention_layernorm = RMSNorm(
             hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context,
@@ -405,6 +412,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         if engram_assets is not None:
             self.engram = Engram(
                 config=_engram_config(config, layer_idx, engram_assets), context=context,
+                module_fqn=f"model.layers.{layer_idx}.engram",
                 engram_storage_backend=getattr(config, "engram_storage_backend", "device"),
             )
 
@@ -508,10 +516,12 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
 class DeepseekV41VisionPatchEmbed(nn.Module):
     """Project flattened RGB patches into the vision hidden space."""
 
-    def __init__(self, patch_size: int, hidden_size: int) -> None:
+    def __init__(self, patch_size: int, hidden_size: int, *, context: Mapping[str, Any] | None = None) -> None:
         """Create the released linear patch projection."""
         super().__init__()
-        self.proj = nn.Linear(3 * patch_size ** 2, hidden_size)
+        self.proj = Linear.from_shape(
+            3 * patch_size ** 2, hidden_size, bias=True, module_fqn="model.vision.patch_embed.proj", context=context,
+        )
 
     def forward(self, patches: torch.Tensor) -> torch.Tensor:
         """Embed ``[patches, 3, patch, patch]`` RGB patches.
@@ -528,17 +538,19 @@ class DeepseekV41VisionBlock(nn.Module):
     """One pre-normalized full-attention vision Transformer block."""
 
     def __init__(self, hidden_size: int, num_attention_heads: int, intermediate_size: int,
-                 *, layer_idx: int = 0) -> None:
+                 *, layer_idx: int = 0, context: Mapping[str, Any] | None = None) -> None:
         """Create a released V4.1 vision block."""
         super().__init__()
         self.norm1 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
         self.attn = deepseek_v41_vision_attention(
             hidden_size=hidden_size, num_attention_heads=num_attention_heads,
-            module_fqn=f"model.vision.blocks.{layer_idx}.attn",
+            module_fqn=f"model.vision.blocks.{layer_idx}.attn", context=context,
         )
         self.norm2 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
-        self.mlp = SwiGLUMLPModule(config=SimpleNamespace(
-            hidden_size=hidden_size, intermediate_size=intermediate_size, bias=False))
+        # Vision rows keep the encoder layout instead of the text MLP's sequence sharding.
+        with family_construction_context(f"model.vision.blocks.{layer_idx}.mlp", context):
+            self.mlp = SwiGLUMLPModule(config=SimpleNamespace(
+                hidden_size=hidden_size, intermediate_size=intermediate_size, bias=False))
 
     def forward(
             self,
@@ -560,7 +572,7 @@ class DeepseekV41VisionBlock(nn.Module):
 class DeepseekV41VisionTower(nn.Module):
     """DeepSeek V4.1 ViT over one independently processed image grid."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, context: Mapping[str, Any] | None = None) -> None:
         """Create the configured vision tower from V4.1 extension fields."""
         super().__init__()
         # Let the model-owned checkpoint policy discover every vision block.
@@ -574,13 +586,13 @@ class DeepseekV41VisionTower(nn.Module):
         self.rope_dim = self.hidden_size // self.num_attention_heads // 2
         if self.rope_dim <= 0 or self.rope_dim % 2:
             raise ValueError("V4.1 vision RoPE dimension must be a positive even number")
-        self.patch_embed = DeepseekV41VisionPatchEmbed(self.patch_size, self.hidden_size)
+        self.patch_embed = DeepseekV41VisionPatchEmbed(self.patch_size, self.hidden_size, context=context)
         self.blocks = nn.ModuleList([
             DeepseekV41VisionBlock(
                 self.hidden_size,
                 self.num_attention_heads,
                 int(config.v41_vision_intermediate_size),
-                layer_idx=index,
+                layer_idx=index, context=context,
             )
             for index in range(int(config.v41_vision_num_hidden_layers))
         ])
@@ -613,12 +625,14 @@ class DeepseekV41VisionTower(nn.Module):
 class DeepseekV41VisionAligner(SpatialMergeProjectorModule):
     """Pixel-unshuffle 3x3 (or configured) ViT features into LLM hidden rows."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, context: Mapping[str, Any] | None = None) -> None:
         """Create the released two-layer aligner."""
-        super().__init__(config=SimpleNamespace(
-            input_size=int(config.v41_vision_hidden_size), hidden_size=int(config.hidden_size),
-            output_size=int(config.hidden_size), downsample_ratio=int(config.v41_vision_downsample_ratio), bias=True,
-        ))
+        with family_construction_context("model.aligner", context):
+            super().__init__(config=SimpleNamespace(
+                input_size=int(config.v41_vision_hidden_size), hidden_size=int(config.hidden_size),
+                output_size=int(config.hidden_size), bias=True,
+                downsample_ratio=int(config.v41_vision_downsample_ratio),
+            ))
 
 
 class _MPipeVision(nn.Module):
@@ -788,8 +802,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         self.vision = None
         self.aligner = None
         if bool(getattr(config, "v41_vision_enabled", False)):
-            self.vision = DeepseekV41VisionTower(config)
-            self.aligner = DeepseekV41VisionAligner(config)
+            self.vision = DeepseekV41VisionTower(config, context=context)
+            self.aligner = DeepseekV41VisionAligner(config, context=context)
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
@@ -1415,7 +1429,8 @@ def get_pipeline_spec() -> PipelineAdapterSpec:
 class DSparkMoE(nn.Module):
     """Keep draft expert dispatch outside the recomputed shared projection."""
 
-    def __init__(self, config: Any, *, context: Mapping[str, Any] | None = None) -> None:
+    def __init__(self, config: Any, *, context: Mapping[str, Any] | None = None,
+                 module_fqn: str = "") -> None:
         """Keep draft routing independent of the backbone's MegaMoE selection."""
         super().__init__()
         draft = copy.copy(config)
@@ -1426,7 +1441,7 @@ class DSparkMoE(nn.Module):
         self.num_experts = draft.num_local_experts
         self.gate = deepseek_v41_gate(config=draft, context=context)
         self.experts, self.shared_experts = _build_experts(
-            draft, context, DeepseekV41BuildOptions(), draft=True,
+            draft, context, DeepseekV41BuildOptions(), module_fqn=module_fqn, draft=True,
         )
 
     def forward(
@@ -1483,11 +1498,13 @@ def _checkpoint(function: Callable, *args: Any) -> Any:
 class DSparkMarkovHead(nn.Module):
     """Low-rank 2-gram head biasing draft logits with the previous token."""
 
-    def __init__(self, vocab_size: int, markov_rank: int) -> None:
+    def __init__(self, vocab_size: int, markov_rank: int, *, context: Mapping[str, Any] | None = None) -> None:
         """Create the tied-rank embedding and output projections."""
         super().__init__()
         self.embed = nn.Embedding(vocab_size, markov_rank)
-        self.head = nn.Linear(markov_rank, vocab_size, bias=False)
+        self.head = Linear.from_shape(
+            markov_rank, vocab_size, bias=False, module_fqn="dspark.markov_head.head", context=context,
+        )
 
     def forward(self, token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the vocabulary bias and the rank-space embedding.
@@ -1521,13 +1538,16 @@ class DSparkConfidenceHead(nn.Module):
 class DSparkStage(nn.Module):
     """One trainable DSpark Transformer stage with pipelined-mHC semantics."""
 
-    def __init__(self, config: Any, mlp_factory: Any, context: Mapping[str, Any] | None = None) -> None:
+    def __init__(self, config: Any, mlp_factory: Callable[[], nn.Module] | None = None,
+                 context: Mapping[str, Any] | None = None,
+                 *, stage_idx: int = 0) -> None:
         """Create the stage from the shared crop configuration.
 
         Args:
             config: Crop configuration carrying ``v41_dspark_*`` fields.
-            mlp_factory: Zero-argument callable building the stage MoE FFN.
+            mlp_factory: Optional zero-argument factory overriding the stage MoE FFN.
             context: Logical parallel topology for family selection.
+            stage_idx: Zero-based index in the draft stage list.
         """
         super().__init__()
         self.hc_mult = int(config.hc_mult)
@@ -1535,8 +1555,12 @@ class DSparkStage(nn.Module):
         self.ffn_hc = _build_mhc(config, context, draft=True)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.self_attn = DSparkDraftAttention(config)
-        self.mlp = mlp_factory()
+        self.self_attn = DSparkDraftAttention(
+            config, module_fqn=f"dspark.stages.{stage_idx}.self_attn", context=context,
+        )
+        self.mlp = mlp_factory() if mlp_factory is not None else DSparkMoE(
+            config, context=context, module_fqn=f"dspark.stages.{stage_idx}.mlp",
+        )
 
     def _pre_ffn(
             self,
@@ -1624,7 +1648,8 @@ class DeepseekV41DSpark(nn.Module):
     coefficients, without materializing FP4/FP8 scale companions.
     """
 
-    def __init__(self, config: Any, mlp_factory: Any, context: Mapping[str, Any] | None = None) -> None:
+    def __init__(self, config: Any, mlp_factory: Callable[[], nn.Module] | None = None,
+                 context: Mapping[str, Any] | None = None) -> None:
         """Create ``num_stages`` DSpark stages plus entry/exit components."""
         super().__init__()
         self.block_size = int(config.v41_dspark_block_size)
@@ -1642,10 +1667,13 @@ class DeepseekV41DSpark(nn.Module):
         if self.block_size <= 0 or self.num_targets == 0:
             raise ValueError("DSpark requires a positive block size and target layers")
         hidden = int(config.hidden_size)
-        self.main_proj = nn.Linear(hidden * self.num_targets, hidden, bias=False)
+        self.main_proj = Linear.from_shape(
+            hidden * self.num_targets, hidden, bias=False, module_fqn="dspark.main_proj", context=context,
+        )
         self.main_norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
         depth = int(config.v41_dspark_depth)
-        self.stages = nn.ModuleList(DSparkStage(config, mlp_factory, context) for _ in range(depth))
+        self.stages = nn.ModuleList(DSparkStage(config, mlp_factory, context, stage_idx=i)
+                                    for i in range(depth))
         # v1 deviation (recorded): the released checkpoint feeds the noise
         # placeholder through the tied backbone embedding row; a drafter-owned
         # vector is training-equivalent and avoids sharded-embedding lookups
@@ -1656,7 +1684,9 @@ class DeepseekV41DSpark(nn.Module):
         self.noise_embedding = nn.Parameter(
             torch.randn(hidden) * float(config.initializer_range))
         self.norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
-        self.markov_head = DSparkMarkovHead(int(config.vocab_size), int(config.v41_dspark_markov_rank))
+        self.markov_head = DSparkMarkovHead(
+            int(config.vocab_size), int(config.v41_dspark_markov_rank), context=context,
+        )
         self.confidence_head = DSparkConfidenceHead(hidden + int(config.v41_dspark_markov_rank))
 
     def _rope_tables(self, seq: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1805,15 +1835,13 @@ class DeepseekV41DSpark(nn.Module):
         # spike to one chunk (same technique as the repository chunk loss).
         # The tied head may live as a sharded distributed tensor once it owns
         # an FSDP unit; gather one frozen full copy for the draft projection.
-        raw_head_weight = lm_head.weight
-        if hasattr(raw_head_weight, "full_tensor"):
-            raw_head_weight = raw_head_weight.full_tensor()
-        head_weight = raw_head_weight.detach()
+        head_weight = frozen_projection_weight(lm_head.weight)
+        project = getattr(lm_head, "project", functional.linear)
         chunk = self.loss_chunk_size
 
         def _chunk_objective(hidden_chunk, markov_chunk, target_chunk):
             markov_bias, markov_embed = self.markov_head(markov_chunk)
-            logits = functional.linear(hidden_chunk, head_weight) + markov_bias  # pylint: disable=not-callable
+            logits = project(hidden_chunk, head_weight) + markov_bias
             chunk_mask = target_chunk != IGNORE_INDEX
             ce_sum = functional.cross_entropy(
                 logits.reshape(-1, logits.shape[-1]).float(),
@@ -1879,16 +1907,14 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = DeepseekV41Model(config, context=context, options=options)
         self.vocab_size = config.vocab_size
-        self.lm_head = CausalLMHead(config=config, context=context)
+        self.lm_head = CausalLMHead(config=config, module_fqn="lm_head", context=context)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_local_experts
         self.num_experts_per_tok = config.num_experts_per_tok
         self.dspark = None
         self.dspark_loss_coeff = 0.0
         if int(getattr(config, "v41_dspark_depth", 0) or 0) > 0:
-            self.dspark = DeepseekV41DSpark(
-                config, mlp_factory=partial(DSparkMoE, config, context=context), context=context,
-            )
+            self.dspark = DeepseekV41DSpark(config, context=context)
             self.dspark_loss_coeff = float(getattr(config, "v41_dspark_loss_coeff", 1.0))
         self.post_init()
 

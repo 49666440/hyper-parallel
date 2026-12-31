@@ -23,9 +23,11 @@ from torch import nn
 
 from hyper_parallel.components.modules.linear.linear_family import replace_linear_with_policy
 from hyper_parallel.components.modules.module_family import (
-    ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
+    FamilyRequest, ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
 )
-from hyper_parallel.components.quantization.config import LowPrecisionConfig, LowPrecisionDtypeScheme
+from hyper_parallel.components.quantization.config import (
+    CSA2PrecisionConfig, LowPrecisionConfig, LowPrecisionDtypeScheme,
+)
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
 from hyper_parallel.distributed._builder.family_layout import validate_tp_boundary
 from hyper_parallel.distributed.context_parallel.indexer_balance import (
@@ -37,6 +39,23 @@ from hyper_parallel.models.replacement import module_replacement
 from .compressed_sparse_attention2 import CompressedSparseAttention2Module
 from .cp_compressed_sparse_attention2 import CPCompressedSparseAttention2, _TPCompressedSparseAttention2
 from .quantized_compressed_sparse_attention2 import QuantizedCompressedSparseAttention2Module
+
+
+def _configure_precision(
+    *, request: FamilyRequest, rule: CSA2PrecisionConfig, module_fqn: str,
+) -> tuple[FamilyRequest, LowPrecisionConfig]:
+    """Bind CSA2 cache QAT and selected projections while preserving communication options."""
+    if not isinstance(rule, CSA2PrecisionConfig):
+        raise TypeError(f"{module_fqn}: compressed_sparse_attention2 requires CSA2PrecisionConfig")
+    arguments = dict(request.kwargs)
+    if arguments.get("linear_format") or arguments.get("quantized_linears") is not None:
+        raise ValueError(
+            f"{module_fqn}: precision is configured in both the module family and training.low_precision"
+        )
+    selectors = {"linear_format": rule.linear_format}
+    if rule.quantized_linears is not None:
+        selectors["quantized_linears"] = rule.quantized_linears
+    return FamilyRequest(request.target, {**arguments, **selectors}), rule.cache_policy()
 
 
 def _sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
@@ -139,12 +158,12 @@ def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_i
                  indexer_balance_block_size: int | None = None,
                  indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather") -> nn.Module:
     """Retain CP options in family provenance without adding them to local math."""
-    del module_fqn, indexer_load_balance, main_kv_comm, index_k_comm
+    del indexer_load_balance, main_kv_comm, index_k_comm
     del indexer_balance_block_size, indexer_zigzag_min_length
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else QuantizedCompressedSparseAttention2Module)
     return implementation(module, config=config, layer_idx=layer_idx,
-                          low_precision=_active_quantization_config(context))
+                          module_fqn=module_fqn, context=context, low_precision=_active_quantization_config(context))
 
 
 def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
@@ -153,9 +172,8 @@ def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx:
               indexer_balance_block_size: int | None = None,
               indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather") -> nn.Module:
     """Build the CP variant with the active cache quantization policy."""
-    del module_fqn
     return CPCompressedSparseAttention2(
-        module, config=config, layer_idx=layer_idx,
+        module, config=config, layer_idx=layer_idx, module_fqn=module_fqn, context=context,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
@@ -298,4 +316,5 @@ register_module_family(ModuleFamily(
     variant_rules=_VARIANT_RULES,
     default_variant="local", parallel_axis="cp", topology_axes=("tp",), sharding=_sharding, validate=_validate,
     parallel_spec=_parallel_spec,
+    precision_config="compressed_sparse_attention2", configure_precision=_configure_precision,
 ))

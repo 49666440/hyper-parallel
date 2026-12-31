@@ -27,16 +27,19 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.module_family import (
-    FamilyBoundary, FamilyBuildInfo, _build_family_member, _context_from_mesh, _inherit_initialization_contract,
+    FamilyBoundary, FamilyBuildInfo, _build_family_member, _context_from_mesh,
+    _inherit_initialization_contract,
     collect_family_modules, resolve_family, validate_family_context,
 )
-from hyper_parallel.components.quantization.config import _uses_low_precision
+from hyper_parallel.components.quantization.config import (
+    LowPrecisionConfig, _uses_low_precision,
+)
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.build_context import collect_module_contexts, context_with_config
 from hyper_parallel.models.registry import _normalize_family_key, get_model_adapter
 from hyper_parallel.models.replacement import (
     ModuleReplacementPlan, _apply_module_replacement_actions, _install_module_candidates,
-    _validate_replacement, compile_module_replacements,
+    _match_module_patterns, _validate_replacement, compile_module_replacements,
 )
 from hyper_parallel.components.checkpoint.weight_conversion import get_model_conversion_mapping
 
@@ -186,6 +189,9 @@ def _prepare_family_member(
         validate_family_context(source, context)
         return source, info
     context = _context_from_mesh(None, context)
+    if info.precision_rule is not None:
+        context = {**context, "model_low_precision": context.get("low_precision"),
+                   "low_precision": info.precision_policy}
     member = resolve_family(info.request, context=context, config=info.config_snapshot,
                             module=None if info.origin == "direct" else source)
     previous = info.resolved
@@ -225,6 +231,51 @@ def _finalize_family_modules(model: nn.Module, context: Mapping[str, Any]) -> nn
     for _, candidate, info in prepared:
         candidate._hp_family_build_info = info  # pylint: disable=protected-access
     return model
+
+
+def _matched_precision_boundaries(model: nn.Module, policy: LowPrecisionConfig) -> list[tuple]:
+    """Reuse replacement glob expansion, filtering by the declared module family."""
+    boundaries = collect_family_modules(model)
+    selected, result = set(), []
+    by_id = {id(item.module): item for item in boundaries}
+    cache = {}
+    for config_key, rules in policy.module_policies().items():
+        inventory = {id(item.module): (item.module, item.fqns) for item in boundaries
+                     if item.info.resolved.family.precision_config == config_key}
+        cache.clear()
+        for rule in rules:
+            matches = _match_module_patterns(inventory, tuple(rule.match), cache)
+            matched_patterns = {pattern for patterns in matches.values() for pattern in patterns}
+            missing = set(rule.match) - matched_patterns
+            if missing:
+                raise ValueError(
+                    f"low_precision.{config_key} patterns matched no compatible family: {sorted(missing)}"
+                )
+            for identity in matches:
+                boundary = by_id[identity]
+                if identity in selected:
+                    raise ValueError(f"Conflicting low-precision policies for module aliases {boundary.fqns}")
+                selected.add(identity)
+                result.append((boundary, rule))
+    return result
+
+
+def _validate_module_precision(model: nn.Module, context: Mapping[str, Any]) -> None:
+    """Audit construction-time coverage and aliases without rebuilding direct members."""
+    policy = context.get("low_precision")
+    if not isinstance(policy, LowPrecisionConfig) or not policy.has_module_policies:
+        return
+    for boundary, rule in _matched_precision_boundaries(model, policy):
+        info = boundary.info
+        if info.module_fqn not in boundary.fqns:
+            raise ValueError(
+                f"Declared module_fqn {info.module_fqn!r} differs from registered paths {boundary.fqns}"
+            )
+        if info.precision_rule != rule:
+            raise ValueError(
+                f"{boundary.fqns}: pass the matching low-precision context and module_fqn at construction; "
+                "prepared families cannot be configured retroactively"
+            )
 
 
 def construct_family_model(
@@ -304,6 +355,7 @@ def prepare_model_components(
             model, plan, weights_mapping=weights, context=preparation_context,
             capture_checkpoint_metadata=capture_checkpoint_metadata,
         )
+    _validate_module_precision(model, preparation_context)
     model._hp_components_prepared = True  # pylint: disable=protected-access
     model._hp_family_weight_mapping = weights  # pylint: disable=protected-access
     return model, weights
@@ -331,7 +383,7 @@ def _validate_low_precision_targets(
 ) -> None:
     """Validate a policy after direct members and model-owned defaults are known."""
     low_precision = context.get("low_precision")
-    if low_precision is None or context.get("legacy_low_precision_targets"):
+    if low_precision is None or context.get("legacy_low_precision_targets") or low_precision.has_module_policies:
         return
     if context.get("module_replacement_requests") is None and context.get("module_replacements"):
         return

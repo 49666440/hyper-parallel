@@ -261,14 +261,15 @@ def _sequence_sharding(**kwargs: Any) -> ModuleShardingSpec:
     return ModuleShardingSpec(params={}, in_src={}, in_dst={}, is_boundary=False)
 
 
-def dspark_sequence(*, config: Any, context: Mapping[str, Any] | None = None) -> nn.Module:
+def dspark_sequence(*, config: Any, context: Mapping[str, Any] | None = None,
+                    module_fqn: str = "") -> nn.Module:
     """Select sequence handling from the job topology.
 
     Args:
         config: Draft window and block dimensions.
         context: Family selection and parallel topology.
     """
-    return build_family(dspark_sequence, config=config, context=context)
+    return build_family(dspark_sequence, config=config, module_fqn=module_fqn, context=context)
 
 
 register_module_family(ModuleFamily(
@@ -380,9 +381,10 @@ def _draft_attention_sharding(
     )
 
 
-def dspark_attention(*, config: Any, context: Mapping[str, Any] | None = None, mesh: Any = None) -> nn.Module:
+def dspark_attention(*, config: Any, context: Mapping[str, Any] | None = None, mesh: Any = None,
+                     module_fqn: str = "") -> nn.Module:
     """Build the draft attention family without changing its checkpoint paths."""
-    return build_family(dspark_attention, config=config, context=context, mesh=mesh)
+    return build_family(dspark_attention, config=config, module_fqn=module_fqn, context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
@@ -473,27 +475,30 @@ class DSparkChunkLoss(nn.Module):
 class DSparkStage(nn.Module):
     """One trainable DSpark Transformer stage with pipelined-mHC semantics."""
 
-    def __init__(self, config: Any, mlp_factory: Any, context: Mapping[str, Any] | None = None) -> None:
+    def __init__(self, config: Any, mlp_factory: Any, context: Mapping[str, Any] | None = None,
+                 *, module_fqn: str = "") -> None:
         """Create the stage from the shared crop configuration.
 
         Args:
             config: Crop configuration carrying ``v41_dspark_*`` fields.
-            mlp_factory: Zero-argument callable building the stage MoE FFN.
+            mlp_factory: Callable receiving the stage FFN's complete ``module_fqn``.
+            module_fqn: Complete stage path used by nested Family construction.
             context: Logical parallel topology for family selection.
         """
         super().__init__()
+        prefix = f"{module_fqn}." if module_fqn else ""
         self.hc_mult = int(config.hc_mult)
         mhc_config = SimpleNamespace(
             num_stream=self.hc_mult, hidden_size=config.hidden_size, sinkhorn_iters=config.hc_sinkhorn_iters,
             hc_eps=config.hc_eps, norm_eps=config.rms_norm_eps, use_gamma=True,
             init_scale=1.0, init_method_std=config.initializer_range,
         )
-        self.attn_hc = PipelinedMhc(config=mhc_config, context=context)
-        self.ffn_hc = PipelinedMhc(config=mhc_config, context=context)
+        self.attn_hc = PipelinedMhc(config=mhc_config, module_fqn=f"{prefix}attn_hc", context=context)
+        self.ffn_hc = PipelinedMhc(config=mhc_config, module_fqn=f"{prefix}ffn_hc", context=context)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.self_attn = dspark_attention(config=config, context=context)
-        self.mlp = mlp_factory()
+        self.self_attn = dspark_attention(config=config, module_fqn=f"{prefix}self_attn", context=context)
+        self.mlp = mlp_factory(module_fqn=f"{prefix}mlp")
 
     def forward(
             self,
@@ -545,6 +550,7 @@ class DeepseekV41DSpark(nn.Module):
 
     def __init__(
             self, config: Any, mlp_factory: Any, rotary_emb: nn.Module, context: Mapping[str, Any] | None = None,
+            *, module_fqn: str = "",
     ) -> None:
         """Create ``num_stages`` DSpark stages plus entry/exit components."""
         super().__init__()
@@ -560,7 +566,11 @@ class DeepseekV41DSpark(nn.Module):
         self.main_proj = nn.Linear(hidden * self.num_targets, hidden, bias=False)
         self.main_norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
         depth = int(config.v41_dspark_depth)
-        self.stages = nn.ModuleList(DSparkStage(config, mlp_factory, context) for _ in range(depth))
+        prefix = f"{module_fqn}." if module_fqn else ""
+        self.stages = nn.ModuleList(
+            DSparkStage(config, mlp_factory, context, module_fqn=f"{prefix}stages.{index}")
+            for index in range(depth)
+        )
         # v1 deviation (recorded): the released checkpoint feeds the noise
         # placeholder through the tied backbone embedding row; a drafter-owned
         # vector is training-equivalent and avoids sharded-embedding lookups
@@ -574,7 +584,7 @@ class DeepseekV41DSpark(nn.Module):
         self.markov_head = DSparkMarkovHead(int(config.vocab_size), int(config.v41_dspark_markov_rank))
         self.confidence_head = DSparkConfidenceHead(hidden + int(config.v41_dspark_markov_rank))
         self.chunk_loss = DSparkChunkLoss()
-        self.sequence = dspark_sequence(config=config, context=context)
+        self.sequence = dspark_sequence(config=config, module_fqn=f"{prefix}sequence", context=context)
 
     def _head_weight(self, lm_head: nn.Module) -> torch.Tensor:
         """Recover the frozen vocabulary projection from a DTensor or a local TP shard."""
@@ -701,21 +711,25 @@ def _dspark_sharding(
 
 def _build_drafter(
     *, config: Any, moe: type[nn.Module], rotary_factory: Callable[..., nn.Module], context: Mapping[str, Any],
+    module_fqn: str = "",
 ) -> DeepseekV41DSpark:
     """Bind the model's factories to the selected job without capturing a mesh in the request."""
     return DeepseekV41DSpark(
         config, mlp_factory=partial(moe, config, context=context),
-        rotary_emb=rotary_factory(config=config, context=context), context=context,
+        rotary_emb=rotary_factory(config=config, context=context,
+                                  module_fqn=f"{module_fqn}.rotary_emb" if module_fqn else "rotary_emb"),
+        module_fqn=module_fqn, context=context,
     )
 
 
 def deepseek_v41_dspark(
     *, config: Any, moe: type[nn.Module], rotary_factory: Callable[..., nn.Module],
-    context: Mapping[str, Any] | None = None, mesh: Any = None,
+    context: Mapping[str, Any] | None = None, mesh: Any = None, module_fqn: str = "",
 ) -> DeepseekV41DSpark:
     """Build the complete drafter with model-provided MoE and rotary embedding factories."""
     return build_family(
-        deepseek_v41_dspark, config=config, moe=moe, rotary_factory=rotary_factory, context=context, mesh=mesh,
+        deepseek_v41_dspark, config=config, moe=moe, rotary_factory=rotary_factory,
+        module_fqn=module_fqn, context=context, mesh=mesh,
     )
 
 

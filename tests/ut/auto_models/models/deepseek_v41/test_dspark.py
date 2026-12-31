@@ -100,7 +100,9 @@ def _build(config: SimpleNamespace) -> tuple[DeepseekV41DSpark, nn.Linear]:
         dim=int(config.head_dim * config.partial_rotary_factor), base=config.rope_theta, rope_type="default",
         factor=1.0, attention_factor=1.0, max_position_embeddings=4096, mrope_section=(),
     ))
-    dspark = DeepseekV41DSpark(config, mlp_factory=lambda: _TinyMlp(config.hidden_size), rotary_emb=rotary)
+    dspark = DeepseekV41DSpark(
+        config, mlp_factory=lambda *, module_fqn: _TinyMlp(config.hidden_size), rotary_emb=rotary,
+    )
     head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
     return dspark, head
 

@@ -206,7 +206,7 @@ class CSA2AttentionInputs:
     raw_key_offset: int = 0
 
 
-def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
+def _build_parameters(config: Any, layer_idx: int, *, module_fqn: str = "", context: Any = None) -> nn.Module:
     """Create the canonical V4.1 parameter tree without importing the model."""
     # Transformers provides V4 parameter classes; CSA2 owns the V4.1 math below.
     # Preserve their construction order so seeded initialization stays compatible.
@@ -214,8 +214,9 @@ def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
     from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Attention
 
     module = DeepseekV4Attention(config, layer_idx)
-    module.q_a_norm = RMSNorm(module=module.q_a_norm)
-    module.kv_norm = RMSNorm(module=module.kv_norm)
+    prefix = f"{module_fqn}." if module_fqn else ""
+    module.q_a_norm = RMSNorm(module=module.q_a_norm, module_fqn=f"{prefix}q_a_norm", context=context)
+    module.kv_norm = RMSNorm(module=module.kv_norm, module_fqn=f"{prefix}kv_norm", context=context)
     # DeepSeek-V4 applies this unweighted RMSNorm after q_b_proj. V4.1
     # explicitly removes it: q_norm remains between wq_a and wq_b, while
     # the projected query heads go directly into RoPE.
@@ -263,12 +264,13 @@ class CompressedSparseAttention2Module(nn.Module):
             config: Any = None,
             layer_idx: int = 0,
             replace_indexer: bool = True,
+            module_fqn: str = "", context: Any = None,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
             raise ValueError("CSA2 requires exactly one of config or module")
         if module is None:
-            module = _build_parameters(config, layer_idx)
+            module = _build_parameters(config, layer_idx, module_fqn=module_fqn, context=context)
         else:
             _validate_source(module)
         super().__init__()

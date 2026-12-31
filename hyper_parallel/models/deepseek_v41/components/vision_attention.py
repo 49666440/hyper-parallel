@@ -564,12 +564,18 @@ class _EncoderQKVLinear(nn.Linear):
         query_weight, key_weight, value_weight = self.weight.chunk(3, dim=0)
         query_bias, key_bias, value_bias = self.bias.chunk(3, dim=0) if self.bias is not None else (None,) * 3
         state = UlyssesQKVA2AState(*(UlyssesInputA2AState(context.cp_mesh) for _ in range(3)))
-        value = functional.linear(tensor, value_weight, value_bias).view(1, count, heads, dim)
+        value = functional.linear(  # pylint: disable=not-callable
+            tensor, value_weight, value_bias,
+        ).view(1, count, heads, dim)
         key_input = launch_input_a2a(value, tensor, state.value, overlap_backward=True)
-        key = functional.linear(key_input, key_weight, key_bias).view(count, heads, dim)
+        key = functional.linear(  # pylint: disable=not-callable
+            key_input, key_weight, key_bias,
+        ).view(count, heads, dim)
         key = _apply_vision_rotary(key, cosine, sine).unsqueeze(0)
         query_input = launch_input_a2a(key, key_input, state.key, overlap_backward=True)
-        query = functional.linear(query_input, query_weight, query_bias).view(count, heads, dim)
+        query = functional.linear(  # pylint: disable=not-callable
+            query_input, query_weight, query_bias,
+        ).view(count, heads, dim)
         query = _apply_vision_rotary(query, cosine, sine).unsqueeze(0)
         return tuple(value.squeeze(0) for value in finish_qkv_inputs(query, state, overlap_backward=True))
 
@@ -644,11 +650,12 @@ class DeepseekV41EncoderParallelAttention(DeepseekV41VisionAttention):
 
 
 def deepseek_v41_vision_attention(*, hidden_size: int, num_attention_heads: int,
-                                  module_fqn: str) -> DeepseekV41EncoderParallelAttention:
+                                  module_fqn: str, context: Mapping[str, Any] | None = None,
+                                  ) -> DeepseekV41EncoderParallelAttention:
     """Build one ViT attention that also runs locally outside an encoder context."""
     return build_family(
         deepseek_v41_vision_attention, hidden_size=hidden_size, num_attention_heads=num_attention_heads,
-        module_fqn=module_fqn,
+        module_fqn=module_fqn, context=context,
     )
 
 

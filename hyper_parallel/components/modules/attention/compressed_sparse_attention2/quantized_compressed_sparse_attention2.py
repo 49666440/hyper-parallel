@@ -100,7 +100,7 @@ class QuantizedCompressedSparseAttention2Module(CompressedSparseAttention2Module
     def __init__(self, module: nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
                  replace_indexer: bool = True,
                  low_precision: LowPrecisionConfig | None = None,
-                 context: Mapping[str, Any] | None = None) -> None:
+                 context: Mapping[str, Any] | None = None, module_fqn: str = "") -> None:
         """Construct attention and bind explicit or enabled context cache policies.
 
         Args:
@@ -112,7 +112,7 @@ class QuantizedCompressedSparseAttention2Module(CompressedSparseAttention2Module
             context: Runtime context containing the enabled cache policy.
         """
         super().__init__(module, config=config, layer_idx=layer_idx,
-                         replace_indexer=replace_indexer)
+                         replace_indexer=replace_indexer, module_fqn=module_fqn, context=context)
         if low_precision is None:
             policy = context.get("low_precision") if isinstance(context, Mapping) else None
             if isinstance(policy, LowPrecisionConfig) and policy.enabled:

@@ -22,6 +22,7 @@ from typing import Any
 from torch import nn
 
 from hyper_parallel.components.modules.module_family import (
+    FamilyRequest,
     FamilyShardingContext,
     ModuleFamily,
     ResolvedFamily,
@@ -34,6 +35,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
     GroupedExpertsConfig,
     GroupedExpertsModule,
 )
+from hyper_parallel.components.quantization.config import GroupedExpertsPrecisionConfig, LowPrecisionDtypeScheme
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
@@ -62,6 +64,27 @@ _LOW_PRECISION_SELECTOR_MODES: tuple[tuple[dict[str, Any], str], ...] = (
     (_low_precision_rule(weight_format="mxfp4", act_format="mxfp8", is_fake_quantize=True), "fake_w4a8"),
     (_low_precision_rule(weight_format="hif8", act_format="hif8"), "hif8"),
 )
+
+
+def _configure_precision(
+    *, request: FamilyRequest, rule: GroupedExpertsPrecisionConfig, module_fqn: str,
+) -> tuple[FamilyRequest, LowPrecisionDtypeScheme]:
+    """Translate expert precision without changing routing, activation or transport semantics."""
+    if not isinstance(rule, GroupedExpertsPrecisionConfig):
+        raise TypeError(f"{module_fqn}: grouped_experts requires GroupedExpertsPrecisionConfig")
+    arguments = dict(request.kwargs)
+    if arguments.get("megakernel", False):
+        raise ValueError(
+            f"{module_fqn}: grouped_experts low precision requires megakernel=False; "
+            "disable use_mega_moe in the model build options"
+        )
+    if any(arguments.get(name, default) != default for name, default in _DEFAULT_LOW_PRECISION_SELECTORS.items()):
+        raise ValueError(
+            f"{module_fqn}: precision is configured in both the module family and training.low_precision"
+        )
+    selectors = {"weight_format": rule.weight_format, "act_format": rule.act_format,
+                 "is_fake_quantize": rule.is_fake_quantize, "fused": rule.fused}
+    return FamilyRequest(request.target, {**arguments, **selectors}), rule.dtype_scheme()
 
 
 def validate_grouped_experts(
@@ -210,4 +233,5 @@ register_module_family(ModuleFamily(
         ),
     ),
     sharding=grouped_experts_sharding, validate=validate_grouped_experts,
+    precision_config="grouped_experts", configure_precision=_configure_precision,
 ))
